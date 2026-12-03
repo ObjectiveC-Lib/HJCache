@@ -26,6 +26,8 @@ typedef NS_ENUM(NSUInteger, HJKVStorageType) {
 @end
 
 
+/// All methods are thread safe. File content is read and written without holding the internal lock,
+/// so reads of other keys are not blocked by a slow write.
 @interface HJKVStorage : NSObject
 
 #pragma mark - Attribute
@@ -33,6 +35,10 @@ typedef NS_ENUM(NSUInteger, HJKVStorageType) {
 @property (nonatomic, readonly) NSString *path;
 @property (nonatomic, readonly) HJKVStorageType type;
 @property (nonatomic) BOOL errorLogsEnabled;
+
+/// Called when the in-memory manifest goes from clean to dirty. The owner is expected to call
+/// `flushManifest` (under its own lock) a short time later, so many operations share one disk write.
+@property (nonatomic, copy, nullable) void (^manifestDirtyBlock)(void);
 
 #pragma mark - Initializer
 
@@ -47,6 +53,14 @@ typedef NS_ENUM(NSUInteger, HJKVStorageType) {
 - (BOOL)saveItemWithKey:(NSString *)key value:(NSData *)value;
 - (BOOL)saveItemWithKey:(NSString *)key value:(NSData *)value
                filename:(nullable NSString *)filename extendedData:(nullable NSData *)extendedData;
+
+/// Stores the file at `path` as the value of `key` without reading it into memory.
+/// The file is moved (`moveFile` YES) or cloned/copied (NO) into the storage. A moved file is not put back on failure.
+- (BOOL)saveItemWithKey:(NSString *)key
+             fileAtPath:(NSString *)path
+               moveFile:(BOOL)moveFile
+               filename:(nullable NSString *)filename
+           extendedData:(nullable NSData *)extendedData;
 
 #pragma mark - Remove Items
 
@@ -65,9 +79,17 @@ typedef NS_ENUM(NSUInteger, HJKVStorageType) {
 - (nullable HJKVStorageItem *)getItemForKey:(NSString *)key;
 - (nullable HJKVStorageItem *)getItemInfoForKey:(NSString *)key;
 - (nullable NSData *)getItemValueForKey:(NSString *)key;
+/// Extended data of an item, without reading its value (the data file is only checked to exist).
+/// Counts as an access, like `getItemForKey:`.
+- (nullable NSData *)getItemExtendedDataForKey:(NSString *)key;
 - (nullable NSArray<HJKVStorageItem *> *)getItemsForKeys:(NSArray<NSString *> *)keys;
 - (nullable NSArray<HJKVStorageItem *> *)getItemInfoForKeys:(NSArray<NSString *> *)keys;
 - (nullable NSDictionary<NSString *, NSData *> *)getItemValueForKeys:(NSArray<NSString *> *)keys;
+
+#pragma mark - Manifest
+
+/// Writes the manifest to disk if it has unsaved changes. Returns NO if the write failed.
+- (BOOL)flushManifest;
 
 #pragma mark - Get Storage Status
 

@@ -11,15 +11,54 @@
 #import <AVFoundation/AVAssetImageGenerator.h>
 #import "HJMemoryCache.h"
 #import "HJDiskCache.h"
+#import <CommonCrypto/CommonCrypto.h>
+
+/// Use the key as file name only when it is safe; otherwise fall back to its SHA-256.
+static NSString *HJVideoSafeBaseName(NSString *key) {
+    BOOL safe = key.length > 0 &&
+                [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 200 &&
+                ![key hasPrefix:@"."] &&
+                [key rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location == NSNotFound;
+    if (safe) return key;
+    const char *str = key.UTF8String ?: "";
+    unsigned char r[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(str, (CC_LONG)strlen(str), r);
+    static const char table[] = "0123456789abcdef";
+    char hex[CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        hex[i * 2] = table[r[i] >> 4];
+        hex[i * 2 + 1] = table[r[i] & 0x0F];
+    }
+    return [[NSString alloc] initWithBytes:hex length:sizeof(hex) encoding:NSASCIIStringEncoding];
+}
+
+static NSString *HJVideoFileNameForKey(NSString *key) {
+    return [NSString stringWithFormat:@"%@.mp4", HJVideoSafeBaseName(key)];
+}
 
 static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
     return dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
 }
 
+static NSData *HJVideoArchivedExtendedData(NSData *videoData) {
+    if (videoData.length == 0) return nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [NSKeyedArchiver archivedDataWithRootObject:videoData];
+#pragma clang diagnostic pop
+}
+
+@interface HJDiskCache ()
+/// Implemented in HJDiskCache.m: stores an existing file without reading it into memory.
+- (BOOL)_setFileAtPath:(NSString *)path moveFile:(BOOL)moveFile extendedData:(nullable NSData *)extendedData forKey:(NSString *)key;
+/// Implemented in HJDiskCache.m: reads only the extended data of an entry.
+- (nullable NSData *)_extendedDataForKey:(NSString *)key;
+@end
+
 @interface HJVideoCache ()
 @property (copy, nullable) NSString *path;
-- (void)videoDataRepresentation:(PHAsset *)asset handler:(void (^)(NSData *data))handler;
-- (void)videoDataRepresentation:(PHAsset *)video key:(NSString *)key handler:(void (^)(BOOL success))handler;
+- (void)videoFileRepresentation:(PHAsset *)asset handler:(void (^)(NSURL * _Nullable fileURL))handler;
+- (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString * _Nullable exportedPath))handler;
 @end
 
 
@@ -39,10 +78,11 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
     NSString *name = [path lastPathComponent];
     
     HJDiskCache *diskCache = [[HJDiskCache alloc] initWithPath:path];
+    if (!diskCache) return nil;
     diskCache.name = name;
     diskCache.customArchiveBlock = ^(id object) { return (NSData *)object; };
     diskCache.customUnarchiveBlock = ^(NSData *data) { return (id)data; };
-    diskCache.customFileNameBlock = ^NSString * _Nonnull(NSString * _Nonnull key) { return [self getFileNameForKey:key]; };
+    diskCache.customFileNameBlock = ^NSString * _Nonnull(NSString * _Nonnull key) { return HJVideoFileNameForKey(key); };
     if (!diskCache) return nil;
     
     self = [super init];
@@ -77,31 +117,7 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
     dispatch_async(HJCacheVideoCacheIOQueue(), ^{
         __strong typeof(_self) self = _self;
         if (!self) return;
-        [self videoDataRepresentation:video key:key handler:^(BOOL success) {
-            NSData *data = nil;
-            if (success) {
-                data = [NSData dataWithContentsOfFile:[self getPathForKey:key]];
-                if (videoData.length) {
-                    [HJDiskCache setExtendedData:[NSKeyedArchiver archivedDataWithRootObject:videoData] toObject:data];
-                }
-                if (block) {
-                    [self.diskCache setObject:data forKey:key withBlock:block];
-                } else {
-                    [self.diskCache setObject:data forKey:key];
-                }
-            } else {
-                [self videoDataRepresentation:video handler:^(NSData *data) {
-                    if (videoData.length) {
-                        [HJDiskCache setExtendedData:[NSKeyedArchiver archivedDataWithRootObject:videoData] toObject:data];
-                    }
-                    if (block) {
-                        [self.diskCache setObject:data forKey:key withBlock:block];
-                    } else {
-                        [self.diskCache setObject:data forKey:key];
-                    }
-                }];
-            }
-        }];
+        [self storeAsset:video videoData:videoData forKey:key withBlock:block];
     });
 }
 
@@ -116,24 +132,49 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
     dispatch_async(HJCacheVideoCacheIOQueue(), ^{
         __strong typeof(_self) self = _self;
         if (!self) return;
-        PHFetchResult *fetchResult = [PHAsset fetchAssetsWithALAssetURLs:@[[NSURL fileURLWithPath:path]] options:nil];
+        
+        // A plain file path: clone the file into the cache (APFS), its bytes never go through memory.
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            [self.diskCache _setFileAtPath:path moveFile:NO extendedData:HJVideoArchivedExtendedData(videoData) forKey:key];
+            if (block) block();
+            return;
+        }
+        
+        // Otherwise treat it as an assets-library URL string (deprecated API).
+        NSURL *assetURL = [NSURL URLWithString:path];
+        if (!assetURL) return;
+        PHFetchResult *fetchResult = [PHAsset fetchAssetsWithALAssetURLs:@[assetURL] options:nil];
         PHAsset *asset = fetchResult.firstObject;
         if(!asset) return;
         
-        [self videoDataRepresentation:asset key:key handler:^(BOOL success) {
-            if (success) {
-                NSData *data = [NSData dataWithContentsOfFile:[self getPathForKey:key]];
-                if (videoData.length) {
-                    [HJDiskCache setExtendedData:[NSKeyedArchiver archivedDataWithRootObject:videoData] toObject:data];
-                }
-                if (block) {
-                    [self.diskCache setObject:data forKey:key withBlock:block];
-                } else {
-                    [self.diskCache setObject:data forKey:key];
-                }
+        [self exportVideo:asset handler:^(NSString *exportedPath) {
+            if (exportedPath) {
+                [self.diskCache _setFileAtPath:exportedPath moveFile:YES extendedData:HJVideoArchivedExtendedData(videoData) forKey:key];
+                if (block) block();
             }
         }];
     });
+}
+
+/// Exports the asset (medium quality MP4) and moves the result into the cache. Falls back to the
+/// original file of the asset when it cannot be exported.
+- (void)storeAsset:(PHAsset *)video videoData:(NSData *)videoData forKey:(NSString *)key withBlock:(nullable void(^)(void))block {
+    NSData *extendedData = HJVideoArchivedExtendedData(videoData);
+    [self exportVideo:video handler:^(NSString *exportedPath) {
+        if (exportedPath) {
+            // the exported file is registered as is: no read back, no rewrite
+            [self.diskCache _setFileAtPath:exportedPath moveFile:YES extendedData:extendedData forKey:key];
+            if (block) block();
+            return;
+        }
+        [self videoFileRepresentation:video handler:^(NSURL *fileURL) {
+            if (!fileURL || ![self.diskCache _setFileAtPath:fileURL.path moveFile:NO extendedData:extendedData forKey:key]) {
+                // nothing usable: same as setting a nil object
+                [self.diskCache removeObjectForKey:key];
+            }
+            if (block) block();
+        }];
+    }];
 }
 
 - (void)removeAllVideos {
@@ -175,11 +216,9 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
 - (NSData *)getVideoDataForKey:(NSString *)key {
     if (!key) return nil;
     
-    NSData *object = [self getVideoForKey:key];
-    if (!object) return nil;
-    
+    // Only the extended data file is read, not the video file.
     id extendedData = nil;
-    NSData *data = [HJDiskCache getExtendedDataFromObject:object];
+    NSData *data = [_diskCache _extendedDataForKey:key];
     if (data) {
         extendedData = [NSKeyedUnarchiver unarchiveObjectWithData:data];
     }
@@ -209,7 +248,7 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
 - (NSString *)getFileNameForKey:(NSString *)key {
     if (!key) return nil;
     
-    return [NSString stringWithFormat:@"%@.mp4", key];
+    return HJVideoFileNameForKey(key);
 }
 
 + (unsigned long long)getFileSizeForKey:(NSString *)key {
@@ -223,45 +262,47 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
 
 #pragma mark - Private
 
-- (void)videoDataRepresentation:(PHAsset *)asset handler:(void (^)(NSData *data))handler {
+- (void)videoFileRepresentation:(PHAsset *)asset handler:(void (^)(NSURL *fileURL))handler {
     if (!asset) return;
     
     [HJVideoCache getVideoWithAsset:asset progressHandler:nil completion:^(AVPlayerItem *playerItem, NSDictionary *info) {
-        AVURLAsset *urlAsset = (AVURLAsset *)playerItem.asset;
-        NSURL *url = urlAsset.URL;
-        NSData *data = [NSData dataWithContentsOfURL:url];
+        NSURL *url = nil;
+        // slow-motion / edited videos are AVComposition, which has no URL
+        if ([playerItem.asset isKindOfClass:[AVURLAsset class]]) {
+            url = ((AVURLAsset *)playerItem.asset).URL;
+            if (!url.isFileURL) url = nil;
+        }
         if (handler) {
-            handler(data);
+            handler(url);
         }
     }];
 }
 
-- (void)videoDataRepresentation:(PHAsset *)video key:(NSString *)key handler:(void (^)(BOOL success))handler {
+/// Exports into a temp file (not into the cache directory, so a half written file is never visible there).
+- (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString *exportedPath))handler {
     if (!video) return;
     
-    NSString *path = [self getPathForKey:key];
+    NSString *name = [NSString stringWithFormat:@"HJVideoCache-%@.mp4", [NSUUID UUID].UUIDString];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
     
     [HJVideoCache getVideoWithAsset:video progressHandler:nil completion:^(AVPlayerItem *playerItem, NSDictionary *info) {
-        NSArray *export = [AVAssetExportSession exportPresetsCompatibleWithAsset:playerItem.asset];
+        AVAsset *asset = playerItem.asset;
         NSString *quality = AVAssetExportPresetMediumQuality;
-        if ([export containsObject:quality]) {
-            AVAssetExportSession *exportSession = [[AVAssetExportSession alloc]initWithAsset:playerItem.asset presetName:quality];
-            exportSession.outputURL = [NSURL fileURLWithPath:path];
-            exportSession.shouldOptimizeForNetworkUse = YES;
-            exportSession.outputFileType = AVFileTypeMPEG4;
-            [exportSession exportAsynchronouslyWithCompletionHandler:^{
-                AVAssetExportSessionStatus status = [exportSession status];
-                if (status == AVAssetExportSessionStatusCompleted) {
-                    if (handler) {
-                        handler(YES);
-                    }
-                } else if (status == AVAssetExportSessionStatusFailed) {
-                    if (handler) {
-                        handler(NO);
-                    }
-                }
-            }];
+        if (!asset || ![[AVAssetExportSession exportPresetsCompatibleWithAsset:asset] containsObject:quality]) {
+            if (handler) handler(nil);
+            return;
         }
+        
+        AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:asset presetName:quality];
+        exportSession.outputURL = [NSURL fileURLWithPath:path];
+        exportSession.shouldOptimizeForNetworkUse = YES;
+        exportSession.outputFileType = AVFileTypeMPEG4;
+        [exportSession exportAsynchronouslyWithCompletionHandler:^{
+            // Completed, Failed and Cancelled must all reach the caller
+            BOOL ok = exportSession.status == AVAssetExportSessionStatusCompleted;
+            if (!ok) [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+            if (handler) handler(ok ? path : nil);
+        }];
     }];
 }
 
@@ -294,12 +335,13 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
     assetImageGenerator.appliesPreferredTrackTransform = YES;
     assetImageGenerator.apertureMode = AVAssetImageGeneratorApertureModeEncodedPixels;
     
-    CGImageRef imageRef = NULL;
     CFTimeInterval imageTime = 0;
     NSError *error = nil;
-    imageRef = [assetImageGenerator copyCGImageAtTime:CMTimeMake(imageTime, 60) actualTime:NULL error:&error];
+    CGImageRef imageRef = [assetImageGenerator copyCGImageAtTime:CMTimeMake(imageTime, 60) actualTime:NULL error:&error];
+    if (!imageRef) return nil;
     
-    UIImage *image = imageRef ? [[UIImage alloc] initWithCGImage:imageRef] : nil;
+    UIImage *image = [[UIImage alloc] initWithCGImage:imageRef];
+    CGImageRelease(imageRef); // "copy" returns a +1 reference
     return image;
 }
 
@@ -314,33 +356,30 @@ static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
         AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:nil];
-        if (asset.isExportable) {
-            AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
-            generator.appliesPreferredTrackTransform = YES;
-            generator.apertureMode = AVAssetImageGeneratorApertureModeEncodedPixels;
-            [generator generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:CMTimeMake(2, 1)]]
-                                            completionHandler:^(CMTime requestedTime, CGImageRef  _Nullable image, CMTime actualTime, AVAssetImageGeneratorResult result, NSError * _Nullable error) {
-                if (image && result == AVAssetImageGeneratorSucceeded) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (completed) {
-                            completed(nil, NO);
-                        }
-                    });
-                } else {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (completed) {
-                            completed([[UIImage alloc] initWithCGImage:image], YES);
-                        }
-                    });
-                }
-            }];
-        } else {
+        if (!asset.isExportable) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completed) {
                     completed(nil, NO);
                 }
             });
+            return;
         }
+        
+        AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
+        generator.appliesPreferredTrackTransform = YES;
+        generator.apertureMode = AVAssetImageGeneratorApertureModeEncodedPixels;
+        [generator generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:CMTimeMake(2, 1)]]
+                                        completionHandler:^(CMTime requestedTime, CGImageRef  _Nullable image, CMTime actualTime, AVAssetImageGeneratorResult result, NSError * _Nullable error) {
+            // Referencing the generator keeps it alive until this callback fires.
+            (void)[generator self];
+            // The CGImage is only valid inside this callback: build the UIImage here.
+            UIImage *uiImage = (image && result == AVAssetImageGeneratorSucceeded) ? [[UIImage alloc] initWithCGImage:image] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completed) {
+                    completed(uiImage, uiImage != nil);
+                }
+            });
+        }];
     });
 }
 

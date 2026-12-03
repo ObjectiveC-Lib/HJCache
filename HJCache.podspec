@@ -1,8 +1,8 @@
 Pod::Spec.new do |s|
   s.name         = 'HJCache'
-  s.version      = '2.0.2'
+  s.version      = '2.1.0'
   
-  s.ios.deployment_target = '9.0'
+  s.ios.deployment_target = '11.0'
   
   s.summary      = 'High performance cache framework for iOS'
   s.homepage     = 'https://github.com/ObjectiveC-Lib/HJCache'
@@ -22,9 +22,8 @@ Pod::Spec.new do |s|
   
   s.subspec 'Default' do |default|
     default.source_files = 'HJCache/Default/*.{h,m}'
-    default.framework = 'Photos', 'AVFoundation'
+    default.framework = 'Photos', 'AVFoundation', 'ImageIO'
     default.dependency 'HJCache/Core'
-    default.dependency 'YYImage'
   end
   
   s.subspec 'SDBridge' do |sdbridge|

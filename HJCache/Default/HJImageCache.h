@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
 #import "HJCacheDefine.h"
 
@@ -20,6 +21,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (strong, readonly) HJMemoryCache *memoryCache;
 @property (strong, readonly) HJDiskCache *diskCache;
+
+/// Largest width/height, in pixels, of images decoded from the disk cache. 0 (default) decodes at full size.
+/// When set, images are downsampled while decoding (CGImageSourceCreateThumbnailAtIndex), which avoids
+/// the full size bitmap; the EXIF orientation is then applied to the pixels (imageOrientation is Up).
+/// Smaller images are not upscaled. Images put in the memory cache by `setImage:` are not affected.
+@property CGFloat maxPixelSize;
 
 #pragma mark - Initializer
 

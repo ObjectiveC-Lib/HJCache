@@ -29,8 +29,9 @@
     self = [self init];
     if (self) {
         self.sd_config = config;
-        self.countLimit = config.maxMemoryCount;
-        self.costLimit = config.maxMemoryCost;
+        // In SDWebImage 0 means "no limit"; in HJMemoryCache 0 would evict everything immediately.
+        self.countLimit = config.maxMemoryCount ?: NSUIntegerMax;
+        self.costLimit = config.maxMemoryCost ?: NSUIntegerMax;
     }
     return self;
 }

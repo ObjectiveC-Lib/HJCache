@@ -13,10 +13,10 @@
 #import <time.h>
 #import <pthread/pthread.h>
 
-#define Lock() pthread_mutex_lock(&_lock)
-#define Unlock() pthread_mutex_unlock(&_lock)
-
 static const int extended_data_key;
+
+/// Delay used to merge manifest writes into one.
+static const NSTimeInterval kHJManifestFlushDelay = 2.0;
 
 /// Free disk space in bytes.
 static int64_t _HJDiskSpaceFree(void) {
@@ -40,15 +40,35 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
     }
     unsigned char r[CC_MD5_DIGEST_LENGTH];
     CC_MD5(str, (CC_LONG)strlen(str), r);
-    NSURL *keyURL = [NSURL URLWithString:key];
-    NSString *ext = keyURL ? keyURL.pathExtension : key.pathExtension;
+    
+    static NSCharacterSet *urlSyntax;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableCharacterSet *set = [NSMutableCharacterSet characterSetWithCharactersInString:@":?#;%"];
+        [set formUnionWithCharacterSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        urlSyntax = [set copy];
+    });
+    // Only a key with URL syntax (scheme, query, fragment...) needs NSURL to find its path extension.
+    NSString *ext = nil;
+    if (key && [key rangeOfCharacterFromSet:urlSyntax].location != NSNotFound) {
+        NSURL *keyURL = [NSURL URLWithString:key];
+        ext = keyURL ? keyURL.pathExtension : key.pathExtension;
+    } else {
+        ext = key.pathExtension;
+    }
     // File system has file name length limit, we need to check if ext is too long, we don't add it to the filename
     if (ext.length > HJ_MAX_FILE_EXTENSION_LENGTH) {
         ext = nil;
     }
-    NSString *filename = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%@",
-                          r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10],
-                          r[11], r[12], r[13], r[14], r[15], ext.length == 0 ? @"" : [NSString stringWithFormat:@".%@", ext]];
+    
+    static const char table[] = "0123456789abcdef";
+    char hex[CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
+        hex[i * 2] = table[r[i] >> 4];
+        hex[i * 2 + 1] = table[r[i] & 0x0F];
+    }
+    NSString *filename = [[NSString alloc] initWithBytes:hex length:sizeof(hex) encoding:NSASCIIStringEncoding];
+    if (ext.length > 0) filename = [filename stringByAppendingFormat:@".%@", ext];
     return filename;
 }
 #pragma clang diagnostic pop
@@ -103,15 +123,14 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
 
 - (void)_trimInBackground {
     __weak typeof (self) _self = self;
+    // HJKVStorage is thread safe: a background trim does not need to hold back reads
     dispatch_async(_queue, ^{
         __strong typeof (_self) self = _self;
         if (!self) return;
-        Lock();
         [self _trimToCost:self.costLimit];
         [self _trimToCount:self.countLimit];
         [self _trimToAge:self.ageLimit];
         [self _trimToFreeDiskSpace:self.freeDiskSpaceLimit];
-        Unlock();
     });
 }
 
@@ -161,16 +180,39 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
     return filename;
 }
 
+- (void)_scheduleManifestFlush {
+    __weak typeof(self) _self = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHJManifestFlushDelay * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        __strong typeof(_self) self = _self;
+        if (!self) return;
+        [self->_kv flushManifest]; // serializes and writes outside of the storage lock
+    });
+}
+
+- (void)_appDidEnterBackground {
+    [_kv flushManifest];
+}
+
 - (void)_appWillBeTerminated {
-    Lock();
-    _kv = nil;
-    Unlock();
+    // `_kv` is read without a lock by the accessors, so it is kept (not set to nil) here.
+    [_kv flushManifest];
+}
+
+- (void)_writeAsync:(dispatch_block_t)block {
+    // writes are barriers: they keep their order, and a read queued after a write sees it
+    dispatch_barrier_async(_queue, block);
+}
+
+- (void)_readAsync:(dispatch_block_t)block {
+    // reads run concurrently with each other
+    dispatch_async(_queue, block);
 }
 
 #pragma mark - Initializer
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationWillTerminateNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
     pthread_mutex_destroy(&_lock);
 }
 
@@ -209,6 +251,11 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
     pthread_mutex_init(&_lock, NULL);
     _queue = dispatch_queue_create("com.hj.cache.disk", DISPATCH_QUEUE_CONCURRENT);
     _inlineThreshold = threshold;
+    
+    __weak typeof(self) weakSelf = self;
+    kv.manifestDirtyBlock = ^{
+        [weakSelf _scheduleManifestFlush];
+    };
     _countLimit = NSUIntegerMax;
     _costLimit = NSUIntegerMax;
     _ageLimit = DBL_MAX;
@@ -219,6 +266,7 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
     _HJDiskCacheSetGlobal(self);
     
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(_appWillBeTerminated) name:UIApplicationWillTerminateNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(_appDidEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
     
     return self;
 }
@@ -227,27 +275,23 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
 
 - (BOOL)containsObjectForKey:(NSString *)key {
     if (!key) return NO;
-    Lock();
-    BOOL contains = [_kv itemExistForKey:key];
-    Unlock();
-    return contains;
+    return [_kv itemExistForKey:key];
 }
 
 - (void)containsObjectForKey:(NSString *)key withBlock:(void(^)(NSString *key, BOOL contains))block {
     if (!block) return;
     __weak typeof (self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _readAsync:^{
         __strong typeof (_self) self = _self;
         BOOL contains = [self containsObjectForKey:key];
         block(key, contains);
-    });
+    }];
 }
 
 - (nullable id<NSCoding>)objectForKey:(NSString *)key {
     if (!key) return nil;
-    Lock();
+    // the file is read without holding any cache-wide lock
     HJKVStorageItem *item = [_kv getItemForKey:key];
-    Unlock();
     if (!item.value) return nil;
     
     id object = nil;
@@ -260,7 +304,7 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
             unarchiver.requiresSecureCoding = NO;
             object = [unarchiver decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:&error];
             if (error) {
-                NSLog(@"NSKeyedUnarchiver unarchive failed with error: %@", error);
+                if (self.errorLogsEnabled) NSLog(@"NSKeyedUnarchiver unarchive failed with error: %@", error);
             }
         } else {
             @try {
@@ -269,10 +313,15 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
                 object = [NSKeyedUnarchiver unarchiveObjectWithData:item.value];
 #pragma clang diagnostic pop
             } @catch (NSException *exception) {
-                NSLog(@"NSKeyedUnarchiver unarchive failed with exception: %@", exception);
+                if (self.errorLogsEnabled) NSLog(@"NSKeyedUnarchiver unarchive failed with exception: %@", exception);
             }
         }
         
+    }
+    if (!object && !_customUnarchiveBlock) {
+        // corrupted entry: evict it, otherwise it stays as a permanent miss
+        [self removeObjectForKey:key];
+        return nil;
     }
     if (object && item.extendedData) {
         [HJDiskCache setExtendedData:item.extendedData toObject:object];
@@ -283,11 +332,11 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
 - (void)objectForKey:(NSString *)key withBlock:(void(^)(NSString *key, id<NSCoding> _Nullable object))block {
     if (!block) return;
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _readAsync:^{
         __strong typeof(_self) self = _self;
         id<NSCoding> object = [self objectForKey:key];
         block(key, object);
-    });
+    }];
 }
 
 
@@ -311,7 +360,7 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
             NSError *error;
             value = [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:&error];
             if (error) {
-                NSLog(@"NSKeyedArchiver archive failed with error: %@", error);
+                if (self.errorLogsEnabled) NSLog(@"NSKeyedArchiver archive failed with error: %@", error);
             }
         } else {
             @try {
@@ -320,162 +369,157 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
                 value = [NSKeyedArchiver archivedDataWithRootObject:object];
 #pragma clang diagnostic pop
             } @catch (NSException *exception) {
-                NSLog(@"NSKeyedArchiver archive failed with exception: %@", exception);
+                if (self.errorLogsEnabled) NSLog(@"NSKeyedArchiver archive failed with exception: %@", exception);
             }
         }
     }
     if (!value) return;
     
-    Lock();
-    HJKVStorageType type = _kv.type;
-    Unlock();
-    
-    NSString *filename = nil;
-    if (type != HJKVStorageTypeInline) {
-        if (value.length > _inlineThreshold) {
-            filename = [self _filenameForKey:key];
-        }
-    }
-    
-    Lock();
+    NSString *filename = [self _filenameForKey:key size:value.length];
+    // the bytes are written outside of the storage lock, then registered
     [_kv saveItemWithKey:key value:value filename:filename extendedData:extendedData];
-    Unlock();
+}
+
+/// Named file for values larger than the inline threshold, nil (generated name) otherwise.
+- (nullable NSString *)_filenameForKey:(NSString *)key size:(unsigned long long)size {
+    if (_kv.type == HJKVStorageTypeInline) return nil;
+    if (size <= _inlineThreshold) return nil;
+    return [self _filenameForKey:key];
+}
+
+/// Extended data stored with `key`, without reading (or unarchiving) the value itself.
+/// Used by HJImageCache, HJVideoCache and the SDWebImage bridge.
+- (nullable NSData *)_extendedDataForKey:(NSString *)key {
+    if (!key) return nil;
+    return [_kv getItemExtendedDataForKey:key];
+}
+
+/// Stores an existing file as the value of `key` without reading it into memory (see HJKVStorage).
+/// Used by HJVideoCache. `extendedData` is stored as is.
+- (BOOL)_setFileAtPath:(NSString *)path moveFile:(BOOL)moveFile extendedData:(nullable NSData *)extendedData forKey:(NSString *)key {
+    if (!key || !path) return NO;
+    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
+    if (!attributes) return NO;
+    NSString *filename = [self _filenameForKey:key size:attributes.fileSize];
+    return [_kv saveItemWithKey:key fileAtPath:path moveFile:moveFile filename:filename extendedData:extendedData];
 }
 
 - (void)setObject:(nullable id<NSCoding>)object forKey:(NSString *)key withBlock:(void(^)(void))block {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         [self setObject:object forKey:key];
         if (block) block();
-    });
+    }];
 }
 
 - (void)removeObjectForKey:(NSString *)key {
     if (!key) return;
-    Lock();
     [_kv removeItemForKey:key];
-    Unlock();
 }
 
 - (void)removeObjectForKey:(NSString *)key withBlock:(void(^)(NSString *key))block {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         [self removeObjectForKey:key];
         if (block) block(key);
-    });
+    }];
 }
 
 - (void)removeAllObjects {
-    Lock();
     [_kv removeAllItems];
-    Unlock();
 }
 
 - (void)removeAllObjectsWithBlock:(void(^)(void))block {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         [self removeAllObjects];
         if (block) block();
-    });
+    }];
 }
 
 - (void)removeAllObjectsWithProgressBlock:(nullable void(^)(int removedCount, int totalCount))progress
                                  endBlock:(nullable void(^)(BOOL error))end {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         if (!self) {
             if (end) end(YES);
             return;
         }
-        Lock();
         [self->_kv removeAllItemsWithProgressBlock:progress endBlock:end];
-        Unlock();
-    });
+    }];
 }
 
 - (NSInteger)totalCount {
-    Lock();
-    int count = [_kv getItemsCount];
-    Unlock();
-    return count;
+    return [_kv getItemsCount];
 }
 
 - (void)totalCountWithBlock:(void(^)(NSInteger totalCount))block {
     if (!block) return;
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _readAsync:^{
         __strong typeof(_self) self = _self;
         NSInteger totalCount = [self totalCount];
         block(totalCount);
-    });
+    }];
 }
 
 - (NSInteger)totalCost {
-    Lock();
-    int count = [_kv getItemsSize];
-    Unlock();
-    return count;
+    return [_kv getItemsSize]; // O(1): HJKVStorage keeps a running total
 }
 
 - (void)totalCostWithBlock:(void(^)(NSInteger totalCost))block {
     if (!block) return;
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _readAsync:^{
         __strong typeof(_self) self = _self;
         NSInteger totalCost = [self totalCost];
         block(totalCost);
-    });
+    }];
 }
 
 #pragma mark - Trim
 
 - (void)trimToCount:(NSUInteger)count {
-    Lock();
     [self _trimToCount:count];
-    Unlock();
 }
 
 - (void)trimToCount:(NSUInteger)count withBlock:(void(^)(void))block {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         [self trimToCount:count];
         if (block) block();
-    });
+    }];
 }
 
 - (void)trimToCost:(NSUInteger)cost {
-    Lock();
     [self _trimToCost:cost];
-    Unlock();
 }
 
 - (void)trimToCost:(NSUInteger)cost withBlock:(void(^)(void))block {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         [self trimToCost:cost];
         if (block) block();
-    });
+    }];
 }
 
 - (void)trimToAge:(NSTimeInterval)age {
-    Lock();
     [self _trimToAge:age];
-    Unlock();
 }
 
 - (void)trimToAge:(NSTimeInterval)age withBlock:(void(^)(void))block {
     __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
+    [self _writeAsync:^{
         __strong typeof(_self) self = _self;
         [self trimToAge:age];
         if (block) block();
-    });
+    }];
 }
 
 #pragma mark - Extended Data
@@ -496,16 +540,16 @@ static void _HJDiskCacheSetGlobal(HJDiskCache *cache) {
 }
 
 - (BOOL)errorLogsEnabled {
-    Lock();
+    pthread_mutex_lock(&_lock);
     BOOL enabled = _kv.errorLogsEnabled;
-    Unlock();
+    pthread_mutex_unlock(&_lock);
     return enabled;
 }
 
 - (void)setErrorLogsEnabled:(BOOL)errorLogsEnabled {
-    Lock();
+    pthread_mutex_lock(&_lock);
     _kv.errorLogsEnabled = errorLogsEnabled;
-    Unlock();
+    pthread_mutex_unlock(&_lock);
 }
 
 @end

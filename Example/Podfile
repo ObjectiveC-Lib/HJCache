@@ -1,5 +1,5 @@
 # Uncomment the next line to define a global platform for your project
-platform :ios, '9.0'
+platform :ios, '15.0'
 
 target 'HJCacheDemo' do
   # Uncomment the next line if you're using Swift or would like to use dynamic frameworks
@@ -11,4 +11,20 @@ target 'HJCacheDemo' do
   pod 'HJCache/Default', :path => '../'
   pod 'HJCache/SDBridge', :path => '../'
   
+end
+
+post_install do |installer|
+  # 1. Fix deployment targets for Xcode
+  minimum_ios_version = Gem::Version.new('15.0')
+
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      current = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+
+      if current.nil? ||
+         Gem::Version.new(current.to_s) < minimum_ios_version
+        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+      end
+    end
+  end
 end

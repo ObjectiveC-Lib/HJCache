@@ -8,16 +8,45 @@
 #import "HJKVStorage.h"
 #import <UIKit/UIKit.h>
 #import <time.h>
+#import <sys/stat.h>
+#import <pthread/pthread.h>
+#import <stdatomic.h>
+#import <errno.h>
+#import <CommonCrypto/CommonCrypto.h>
 
-static const NSUInteger kMaxErrorRetryCount = 0;
-static const NSTimeInterval kMinRetryTimeInterval = 2.0;
 static const int kPathLengthMax = PATH_MAX - 64;
+/// Data files larger than this are memory mapped instead of copied into memory.
+static const int64_t kMappedReadThreshold = 1024 * 1024;
+/// Leftover temp files (from a crash) older than this are removed at launch.
+static const NSTimeInterval kStaleTempFileAge = 10 * 60;
 
 static NSString *const kDataDirectoryName = @"data";
 static NSString *const kTrashDirectoryName = @"trash";
+static NSString *const kTempDirectoryName = @"tmp";
 static NSString *const kManifestFileName = @"manifest.plist";
+static NSString *const kStorageVersionFileName = @"version";
+/// Bump when the on-disk layout (file naming etc.) changes; older caches are wiped once.
+static NSString *const kStorageVersion = @"2";
 
-// 添加文件名生成函数
+// manifest entry keys
+static NSString *const kInfoFilename = @"filename";
+static NSString *const kInfoSize = @"size";
+static NSString *const kInfoModTime = @"modification_time";
+static NSString *const kInfoAccessTime = @"last_access_time";
+/// YES/NO: whether an `.ext` file exists. Entries written by older versions have no flag: the file is checked.
+static NSString *const kInfoHasExt = @"has_ext";
+
+static NSString *HJHexString(const unsigned char *bytes, size_t length) {
+    static const char table[] = "0123456789abcdef";
+    char buffer[128];
+    if (length > sizeof(buffer) / 2) length = sizeof(buffer) / 2;
+    for (size_t i = 0; i < length; i++) {
+        buffer[i * 2] = table[bytes[i] >> 4];
+        buffer[i * 2 + 1] = table[bytes[i] & 0x0F];
+    }
+    return [[NSString alloc] initWithBytes:buffer length:length * 2 encoding:NSASCIIStringEncoding];
+}
+
 static inline NSString *HJSanitizeFileNameString(NSString * _Nullable fileName) {
     if ([fileName length] == 0) {
         return fileName;
@@ -33,26 +62,36 @@ static inline NSString * _Nonnull HJFileNameForKey(NSString * _Nullable key) {
     if (key.length == 0) {
         return @"";
     }
-    
-    // 使用 MD5 哈希生成文件名
+
+    // SHA-256 hex (64 chars): collision resistant and filename safe.
     const char *str = key.UTF8String;
     if (str == NULL) {
         str = "";
     }
-    
-    // 简单的哈希算法，避免依赖 CommonCrypto
-    unsigned long hash = 5381;
-    int c;
-    while ((c = *str++)) {
-        hash = ((hash << 5) + hash) + c; /* hash * 33 + c */
+    unsigned char r[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(str, (CC_LONG)strlen(str), r);
+    NSString *name = HJHexString(r, CC_SHA256_DIGEST_LENGTH);
+    NSString *ext = HJSanitizeFileNameString(key.pathExtension);
+    // keep the whole file name far below NAME_MAX
+    if (ext.length > 0 && [ext lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 32) {
+        name = [name stringByAppendingFormat:@".%@", ext];
     }
-    
-    NSString *ext = key.pathExtension;
-    ext = HJSanitizeFileNameString(ext);
-    
-    NSString *filename = [NSString stringWithFormat:@"%lx%@",
-                          hash, ext.length == 0 ? @"" : [NSString stringWithFormat:@".%@", ext]];
-    return filename;
+    return name;
+}
+
+static inline BOOL HJUnlink(NSString *path) {
+    if (path.length == 0) return NO;
+    return unlink(path.fileSystemRepresentation) == 0;
+}
+
+static inline BOOL HJRename(NSString *from, NSString *to) {
+    if (from.length == 0 || to.length == 0) return NO;
+    return rename(from.fileSystemRepresentation, to.fileSystemRepresentation) == 0;
+}
+
+static inline BOOL HJInfoMayHaveExt(NSDictionary *info) {
+    NSNumber *flag = info[kInfoHasExt];
+    return flag ? flag.boolValue : YES;
 }
 
 /// Returns nil in App Extension.
@@ -73,110 +112,243 @@ static UIApplication *_HJSharedApplication(void) {
 @implementation HJKVStorageItem
 @end
 
+/// Shared with the trash queue blocks (not the storage itself, so they never keep it alive).
+@interface _HJKVTrashState : NSObject {
+@public
+    atomic_bool emptyScheduled;
+}
+@end
+@implementation _HJKVTrashState
+@end
+
+/*
+ Threading
+ ---------
+ `_lock` only guards the in-memory manifest (`_manifest`, `_manifestDirty`, `_totalSize`) plus the
+ cheap metadata syscalls that must stay in step with it (rename into place, unlink). Reading and
+ writing the bytes of data files happens outside of it:
+
+ - a write goes to a unique temp file first, then is renamed into place and registered under the lock
+   (concurrent writes of the same key: the last one to commit wins);
+ - a read snapshots the entry under the lock, reads the file without it, then checks the entry is
+   still the same one (otherwise it retries); a concurrent removal just turns into a miss.
+
+ - a removal only renames the files into `trash/` under the lock (a cheap metadata change); they are
+   unlinked later on the trash queue. A write to the same path afterwards is never touched by that.
+ 
+ `_flushLock` serializes manifest writes (and resets). Lock order: `_flushLock`, then `_lock`.
+ */
 @implementation HJKVStorage {
-    NSString *_path;
     NSString *_dataPath;
     NSString *_trashPath;
+    NSString *_tempPath;
     NSString *_manifestPath;
-    
-    // 添加 NSFileManager 和 manifest 字典
+
     NSFileManager *_fileManager;
-    NSMutableDictionary *_manifest;
-    dispatch_queue_t _manifestQueue;
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *_manifest;
     dispatch_queue_t _trashQueue;
+    _HJKVTrashState *_trashState;
+    BOOL _needsTrashEmpty;
+
+    pthread_mutex_t _lock;
+    pthread_mutex_t _flushLock;
+    BOOL _manifestDirty;
+    BOOL _needsDirtyNotify;
+    int64_t _totalSize;
+}
+
+@synthesize manifestDirtyBlock = _manifestDirtyBlock;
+
+#pragma mark - Lock
+
+- (void)_lock {
+    pthread_mutex_lock(&_lock);
+}
+
+/// Unlocks, then (outside the lock) tells the owner if the manifest just became dirty.
+- (void)_unlock {
+    void (^block)(void) = nil;
+    if (_needsDirtyNotify) {
+        _needsDirtyNotify = NO;
+        block = _manifestDirtyBlock;
+    }
+    BOOL emptyTrash = _needsTrashEmpty;
+    _needsTrashEmpty = NO;
+    pthread_mutex_unlock(&_lock);
+    if (emptyTrash) [self _fileEmptyTrashInBackground];
+    if (block) block();
+}
+
+/// Moves a file out of the data directory (call with `_lock` held). It is unlinked in the background.
+- (void)_trashFileLocked:(NSString *)path {
+    if (path.length == 0) return;
+    NSString *target = [_trashPath stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    if (HJRename(path, target)) {
+        _needsTrashEmpty = YES;
+    } else if (errno != ENOENT) {
+        HJUnlink(path); // e.g. the trash directory is gone: fall back to deleting in place
+    }
+}
+
+- (void)_markManifestDirtyLocked {
+    if (!_manifestDirty) {
+        _manifestDirty = YES;
+        _needsDirtyNotify = YES;
+    }
+}
+
+- (void (^)(void))manifestDirtyBlock {
+    pthread_mutex_lock(&_lock);
+    void (^block)(void) = _manifestDirtyBlock;
+    pthread_mutex_unlock(&_lock);
+    return block;
+}
+
+- (void)setManifestDirtyBlock:(void (^)(void))manifestDirtyBlock {
+    void (^block)(void) = [manifestDirtyBlock copy];
+    pthread_mutex_lock(&_lock);
+    _manifestDirtyBlock = block;
+    pthread_mutex_unlock(&_lock);
+}
+
+#pragma mark - Paths
+
+- (NSString *)_inlinePathForKey:(NSString *)key {
+    return [_dataPath stringByAppendingPathComponent:HJFileNameForKey(key)];
+}
+
+- (NSString *)_extendedDataPathForKey:(NSString *)key {
+    return [_dataPath stringByAppendingPathComponent:[HJFileNameForKey(key) stringByAppendingString:@".ext"]];
+}
+
+/// Path of the data file of a manifest entry.
+- (NSString *)_dataPathForKey:(NSString *)key info:(NSDictionary *)info {
+    NSString *filename = info[kInfoFilename];
+    if (filename.length > 0) return [_dataPath stringByAppendingPathComponent:filename];
+    return [self _inlinePathForKey:key];
+}
+
+- (NSString *)_newTempPath {
+    return [_tempPath stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+}
+
+/// Writes `data` to a new temp file (no lock needed). Returns its path, or nil.
+- (NSString *)_writeTempData:(NSData *)data {
+    NSString *path = [self _newTempPath];
+    if ([data writeToFile:path options:0 error:NULL]) return path;
+    // the tmp directory may have been removed behind our back
+    [_fileManager createDirectoryAtPath:_tempPath withIntermediateDirectories:YES attributes:nil error:NULL];
+    if ([data writeToFile:path options:0 error:NULL]) return path;
+    HJUnlink(path);
+    return nil;
 }
 
 #pragma mark - Manifest Management
 
 - (BOOL)_loadManifest {
     if (!_manifestPath) return NO;
-    
+
     NSData *data = [NSData dataWithContentsOfFile:_manifestPath];
     if (data) {
-        NSDictionary *dict = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
-        if ([dict isKindOfClass:[NSDictionary class]]) {
-            // 深度复制确保所有嵌套对象都是可变的
-            _manifest = [self _deepMutableCopy:dict];
-            return YES;
+        // NSPropertyListMutableContainers makes every nested dictionary mutable, no extra deep copy needed
+        NSDictionary *dict = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListMutableContainers format:NULL error:nil];
+        if (![dict isKindOfClass:[NSMutableDictionary class]]) return NO; // corrupted: let the caller reset
+        int64_t total = 0;
+        for (id info in dict.objectEnumerator) {
+            if (![info isKindOfClass:[NSMutableDictionary class]]) return NO;
+            total += [info[kInfoSize] longLongValue];
         }
+        _manifest = (NSMutableDictionary *)dict;
+        _totalSize = total;
+        return YES;
     }
-    
+
+    // no manifest but data files exist: they are unreachable orphans, reset as well
+    if ([_fileManager contentsOfDirectoryAtPath:_dataPath error:NULL].count > 0) return NO;
+
     _manifest = [NSMutableDictionary new];
+    _totalSize = 0;
     return YES;
 }
 
-// 深度可变复制方法
-- (NSMutableDictionary *)_deepMutableCopy:(NSDictionary *)dict {
-    NSMutableDictionary *mutableDict = [NSMutableDictionary dictionaryWithCapacity:dict.count];
-    
-    for (NSString *key in dict.allKeys) {
-        id value = dict[key];
-        if ([value isKindOfClass:[NSDictionary class]]) {
-            // 递归处理嵌套字典
-            mutableDict[key] = [self _deepMutableCopy:value];
-        } else {
-            // 其他类型直接赋值
-            mutableDict[key] = value;
-        }
-    }
-    
-    return mutableDict;
-}
+/// Real disk write of a manifest (or a snapshot of it).
+- (BOOL)_writeManifestToDisk:(NSDictionary *)manifest {
+    if (!_manifestPath || !manifest) return NO;
 
-- (BOOL)_saveManifest {
-    if (!_manifestPath || !_manifest) return NO;
-    
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:_manifest format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:manifest format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!data) return NO;
     return [data writeToFile:_manifestPath atomically:YES];
 }
 
-- (NSString *)_filePathForKey:(NSString *)key {
-    if (key.length == 0) return nil;
-    NSString *filename = HJFileNameForKey(key);
-    return [_dataPath stringByAppendingPathComponent:filename];
+- (BOOL)flushManifest {
+    pthread_mutex_lock(&_flushLock);
+    [self _lock];
+    if (!_manifestDirty || !_manifest) {
+        [self _unlock];
+        pthread_mutex_unlock(&_flushLock);
+        return YES;
+    }
+    // Entries are mutable (access time): copy them, so serialization never sees a change in progress.
+    NSDictionary *snapshot = [[NSDictionary alloc] initWithDictionary:_manifest copyItems:YES];
+    // Changes from now on dirty the manifest again (and schedule another flush).
+    _manifestDirty = NO;
+    [self _unlock];
+
+    BOOL ok = [self _writeManifestToDisk:snapshot];
+    if (ok) {
+        pthread_mutex_unlock(&_flushLock);
+        return YES;
+    }
+
+    // keep it dirty and ask the owner to try again later (e.g. disk full)
+    [self _lock];
+    _manifestDirty = YES;
+    _needsDirtyNotify = YES;
+    pthread_mutex_unlock(&_flushLock);
+    [self _unlock];
+    return NO;
 }
 
-- (NSString *)_extendedDataPathForKey:(NSString *)key {
-    if (key.length == 0) return nil;
-    NSString *filename = [HJFileNameForKey(key) stringByAppendingString:@".ext"];
-    return [_dataPath stringByAppendingPathComponent:filename];
+#pragma mark - Entries (call with _lock held)
+
+- (void)_removeEntryLocked:(NSString *)key info:(NSDictionary *)info {
+    [self _trashFileLocked:[self _dataPathForKey:key info:info]];
+    if (HJInfoMayHaveExt(info)) [self _trashFileLocked:[self _extendedDataPathForKey:key]];
+    _totalSize -= [info[kInfoSize] longLongValue];
+    if (_totalSize < 0) _totalSize = 0;
+    [_manifest removeObjectForKey:key];
+    [self _markManifestDirtyLocked];
+}
+
+/// All keys, least recently accessed first. Sorted once per trim.
+- (NSArray<NSString *> *)_keysOrderByAccessTimeAscLocked {
+    return [_manifest keysSortedByValueUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        int t1 = [a[kInfoAccessTime] intValue];
+        int t2 = [b[kInfoAccessTime] intValue];
+        if (t1 < t2) return NSOrderedAscending;
+        if (t1 > t2) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
 }
 
 #pragma mark - File Operations
 
-- (BOOL)_fileWriteWithName:(NSString *)filename data:(NSData *)data {
-    NSString *path = [_dataPath stringByAppendingPathComponent:filename];
-    return [data writeToFile:path atomically:NO];
-}
-
-- (NSData *)_fileReadWithName:(NSString *)filename {
-    NSString *path = [_dataPath stringByAppendingPathComponent:filename];
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    return data;
-}
-
-- (BOOL)_fileDeleteWithName:(NSString *)filename {
-    NSString *path = [_dataPath stringByAppendingPathComponent:filename];
-    return [_fileManager removeItemAtPath:path error:NULL];
-}
-
 - (BOOL)_fileMoveAllToTrash {
-    CFUUIDRef uuidRef = CFUUIDCreate(NULL);
-    CFStringRef uuid = CFUUIDCreateString(NULL, uuidRef);
-    CFRelease(uuidRef);
-    NSString *tmpPath = [_trashPath stringByAppendingPathComponent:(__bridge NSString *)(uuid)];
+    NSString *tmpPath = [_trashPath stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
     BOOL suc = [_fileManager moveItemAtPath:_dataPath toPath:tmpPath error:nil];
-    if (suc) {
-        suc = [_fileManager createDirectoryAtPath:_dataPath withIntermediateDirectories:YES attributes:nil error:NULL];
-    }
-    CFRelease(uuid);
-    return suc;
+    // the data directory must exist afterwards in any case
+    BOOL created = [_fileManager createDirectoryAtPath:_dataPath withIntermediateDirectories:YES attributes:nil error:NULL];
+    return suc && created;
 }
 
 - (void)_fileEmptyTrashInBackground {
+    // coalesced: many removals in a row schedule one pass
+    _HJKVTrashState *state = _trashState;
+    if (atomic_exchange(&state->emptyScheduled, true)) return;
     NSString *trashPath = _trashPath;
-    dispatch_queue_t queue = _trashQueue;
-    dispatch_async(queue, ^{
+    dispatch_async(_trashQueue, ^{
+        // cleared first: files trashed while this pass runs schedule another one
+        atomic_store(&state->emptyScheduled, false);
         NSFileManager *manager = [NSFileManager new];
         NSArray *directoryContents = [manager contentsOfDirectoryAtPath:trashPath error:NULL];
         for (NSString *path in directoryContents) {
@@ -186,250 +358,191 @@ static UIApplication *_HJSharedApplication(void) {
     });
 }
 
-#pragma mark - Manifest Operations
-
-- (BOOL)_manifestSaveWithKey:(NSString *)key value:(NSData *)value fileName:(NSString *)fileName extendedData:(NSData *)extendedData {
-    if (!_manifest) return NO;
-    
-    int timestamp = (int)time(NULL);
-    NSMutableDictionary *itemInfo = [NSMutableDictionary new];
-    itemInfo[@"filename"] = fileName ?: @"";
-    itemInfo[@"size"] = @(value.length);
-    itemInfo[@"modification_time"] = @(timestamp);
-    itemInfo[@"last_access_time"] = @(timestamp);
-    
-    _manifest[key] = itemInfo;
-    
-    // 保存扩展数据到单独文件
-    if (extendedData) {
-        NSString *extendedDataPath = [self _extendedDataPathForKey:key];
-        [extendedData writeToFile:extendedDataPath atomically:YES];
-    }
-    
-    return [self _saveManifest];
-}
-
-- (BOOL)_manifestUpdateAccessTimeWithKey:(NSString *)key {
-    if (!_manifest) return NO;
-    
-    NSMutableDictionary *itemInfo = _manifest[key];
-    if (itemInfo) {
-        itemInfo[@"last_access_time"] = @((int)time(NULL));
-        return [self _saveManifest];
-    }
-    return NO;
-}
-
-- (BOOL)_manifestDeleteItemWithKey:(NSString *)key {
-    if (!_manifest) return NO;
-    
-    [_manifest removeObjectForKey:key];
-    
-    // 删除扩展数据文件
-    NSString *extendedDataPath = [self _extendedDataPathForKey:key];
-    [_fileManager removeItemAtPath:extendedDataPath error:NULL];
-    
-    return [self _saveManifest];
-}
-
-- (BOOL)_manifestDeleteItemWithKeys:(NSArray *)keys {
-    if (!_manifest) return NO;
-    
-    for (NSString *key in keys) {
-        [_manifest removeObjectForKey:key];
-        
-        // 删除扩展数据文件
-        NSString *extendedDataPath = [self _extendedDataPathForKey:key];
-        [_fileManager removeItemAtPath:extendedDataPath error:NULL];
-    }
-    
-    return [self _saveManifest];
-}
-
-- (HJKVStorageItem *)_manifestGetItemWithKey:(NSString *)key excludeInlineData:(BOOL)excludeInlineData {
-    if (!_manifest) return nil;
-    
-    NSDictionary *itemInfo = _manifest[key];
-    if (!itemInfo) return nil;
-    
-    HJKVStorageItem *item = [HJKVStorageItem new];
-    item.key = key;
-    item.filename = itemInfo[@"filename"];
-    item.size = [itemInfo[@"size"] intValue];
-    item.modTime = [itemInfo[@"modification_time"] intValue];
-    item.accessTime = [itemInfo[@"last_access_time"] intValue];
-    
-    // 读取扩展数据
-    NSString *extendedDataPath = [self _extendedDataPathForKey:key];
-    if ([_fileManager fileExistsAtPath:extendedDataPath]) {
-        item.extendedData = [NSData dataWithContentsOfFile:extendedDataPath];
-    }
-    
-    // 读取数据值
-    if (!excludeInlineData) {
-        if (item.filename.length > 0) {
-            item.value = [self _fileReadWithName:item.filename];
-        } else {
-            // 如果没有文件名，数据直接存储在文件中
-            NSString *filePath = [self _filePathForKey:key];
-            item.value = [NSData dataWithContentsOfFile:filePath];
-        }
-    }
-    
-    return item;
-}
-
-- (NSMutableArray *)_manifestGetItemWithKeys:(NSArray *)keys excludeInlineData:(BOOL)excludeInlineData {
-    if (!_manifest) return nil;
-    
-    NSMutableArray *items = [NSMutableArray new];
-    for (NSString *key in keys) {
-        HJKVStorageItem *item = [self _manifestGetItemWithKey:key excludeInlineData:excludeInlineData];
-        if (item) {
-            [items addObject:item];
-        }
-    }
-    return items;
-}
-
-- (NSData *)_manifestGetValueWithKey:(NSString *)key {
-    if (!_manifest) return nil;
-    
-    NSDictionary *itemInfo = _manifest[key];
-    if (!itemInfo) return nil;
-    
-    NSString *filename = itemInfo[@"filename"];
-    if (filename.length > 0) {
-        return [self _fileReadWithName:filename];
-    } else {
-        // 如果没有文件名，数据直接存储在文件中
-        NSString *filePath = [self _filePathForKey:key];
-        return [NSData dataWithContentsOfFile:filePath];
-    }
-}
-
-- (NSString *)_manifestGetFilenameWithKey:(NSString *)key {
-    if (!_manifest) return nil;
-    
-    NSDictionary *itemInfo = _manifest[key];
-    return itemInfo[@"filename"];
-}
-
-- (NSMutableArray *)_manifestGetFilenamesWithKeys:(NSArray *)keys {
-    if (!_manifest) return nil;
-    
-    NSMutableArray *filenames = [NSMutableArray new];
-    for (NSString *key in keys) {
-        NSString *filename = [self _manifestGetFilenameWithKey:key];
-        if (filename.length > 0) {
-            [filenames addObject:filename];
-        }
-    }
-    return filenames;
-}
-
-- (NSMutableArray *)_manifestGetFilenamesWithSizeLargerThan:(int)size {
-    if (!_manifest) return nil;
-    
-    NSMutableArray *filenames = [NSMutableArray new];
-    for (NSString *key in _manifest.allKeys) {
-        NSDictionary *itemInfo = _manifest[key];
-        int itemSize = [itemInfo[@"size"] intValue];
-        if (itemSize > size) {
-            NSString *filename = itemInfo[@"filename"];
-            if (filename.length > 0) {
-                [filenames addObject:filename];
+/// Temp files of writes interrupted by a crash. Recent ones may belong to a write in progress.
+- (void)_removeStaleTempFilesInBackground {
+    NSString *tempPath = _tempPath;
+    dispatch_async(_trashQueue, ^{
+        NSFileManager *manager = [NSFileManager new];
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:-kStaleTempFileAge];
+        for (NSString *name in [manager contentsOfDirectoryAtPath:tempPath error:NULL]) {
+            NSString *fullPath = [tempPath stringByAppendingPathComponent:name];
+            NSDate *date = [[manager attributesOfItemAtPath:fullPath error:NULL] fileModificationDate];
+            if (date && [date compare:limit] == NSOrderedAscending) {
+                [manager removeItemAtPath:fullPath error:NULL];
             }
         }
-    }
-    return filenames;
-}
-
-- (NSMutableArray *)_manifestGetFilenamesWithTimeEarlierThan:(int)time {
-    if (!_manifest) return nil;
-    
-    NSMutableArray *filenames = [NSMutableArray new];
-    for (NSString *key in _manifest.allKeys) {
-        NSDictionary *itemInfo = _manifest[key];
-        int accessTime = [itemInfo[@"last_access_time"] intValue];
-        if (accessTime < time) {
-            NSString *filename = itemInfo[@"filename"];
-            if (filename.length > 0) {
-                [filenames addObject:filename];
-            }
-        }
-    }
-    return filenames;
-}
-
-- (NSMutableArray *)_manifestGetItemSizeInfoOrderByTimeAscWithLimit:(int)count {
-    if (!_manifest) return nil;
-    
-    // 按访问时间排序
-    NSArray *sortedKeys = [_manifest.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *key1, NSString *key2) {
-        NSDictionary *info1 = _manifest[key1];
-        NSDictionary *info2 = _manifest[key2];
-        int time1 = [info1[@"last_access_time"] intValue];
-        int time2 = [info2[@"last_access_time"] intValue];
-        return time1 - time2;
-    }];
-    
-    NSMutableArray *items = [NSMutableArray new];
-    int limit = MIN(count, (int)sortedKeys.count);
-    for (int i = 0; i < limit; i++) {
-        NSString *key = sortedKeys[i];
-        NSDictionary *itemInfo = _manifest[key];
-        
-        HJKVStorageItem *item = [HJKVStorageItem new];
-        item.key = key;
-        item.filename = itemInfo[@"filename"];
-        item.size = [itemInfo[@"size"] intValue];
-        [items addObject:item];
-    }
-    return items;
-}
-
-- (int)_manifestGetItemCountWithKey:(NSString *)key {
-    if (!_manifest) return 0;
-    return _manifest[key] ? 1 : 0;
-}
-
-- (int)_manifestGetTotalItemSize {
-    if (!_manifest) return 0;
-    
-    int totalSize = 0;
-    for (NSDictionary *itemInfo in _manifest.allValues) {
-        totalSize += [itemInfo[@"size"] intValue];
-    }
-    return totalSize;
-}
-
-- (int)_manifestGetTotalItemCount {
-    if (!_manifest) return 0;
-    return (int)_manifest.count;
+    });
 }
 
 #pragma mark - Private
 
+/// Must not be called with `_lock` held.
 - (void)_reset {
-    // 删除 manifest 文件
+    pthread_mutex_lock(&_flushLock);
+    [self _lock];
     [_fileManager removeItemAtPath:_manifestPath error:nil];
-    
+
     [self _fileMoveAllToTrash];
     [self _fileEmptyTrashInBackground];
-    
-    // 重新初始化 manifest
+
+    // 重新初始化 manifest（立即落盘，因为数据目录已经被清空）
     _manifest = [NSMutableDictionary new];
-    [self _saveManifest];
+    _totalSize = 0;
+    _manifestDirty = NO;
+    [self _writeManifestToDisk:_manifest];
+    [self _unlock];
+    pthread_mutex_unlock(&_flushLock);
+}
+
+/// Moves the temp file(s) into place and registers the entry. Consumes the temp files.
+- (BOOL)_commitItemWithKey:(NSString *)key
+                  tempPath:(NSString *)tempPath
+                      size:(int64_t)size
+                  filename:(NSString *)filename
+              tempExtPath:(NSString *)tempExtPath {
+    NSString *newPath = filename.length ? [_dataPath stringByAppendingPathComponent:filename] : [self _inlinePathForKey:key];
+    NSString *extPath = [self _extendedDataPathForKey:key];
+
+    [self _lock];
+    NSMutableDictionary *old = _manifest[key];
+    NSString *oldPath = old ? [self _dataPathForKey:key info:old] : nil;
+
+    if (!HJRename(tempPath, newPath)) {
+        [self _unlock];
+        HJUnlink(tempPath);
+        HJUnlink(tempExtPath);
+        return NO;
+    }
+    if (tempExtPath) {
+        if (!HJRename(tempExtPath, extPath)) {
+            // the new data file may already have replaced the old one: drop the entry altogether
+            if (old) [self _removeEntryLocked:key info:old];
+            HJUnlink(newPath);
+            [self _unlock];
+            HJUnlink(tempExtPath);
+            return NO;
+        }
+    } else if (old && HJInfoMayHaveExt(old)) {
+        // overwriting without extended data must not keep the old one
+        [self _trashFileLocked:extPath];
+    }
+    // data moved to another file (e.g. small -> large): drop the stale one
+    if (oldPath && ![oldPath isEqualToString:newPath]) [self _trashFileLocked:oldPath];
+
+    int timestamp = (int)time(NULL);
+    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithCapacity:5];
+    info[kInfoFilename] = filename ?: @"";
+    info[kInfoSize] = @(size);
+    info[kInfoModTime] = @(timestamp);
+    info[kInfoAccessTime] = @(timestamp);
+    info[kInfoHasExt] = @(tempExtPath != nil);
+
+    _totalSize += size - [old[kInfoSize] longLongValue];
+    if (_totalSize < 0) _totalSize = 0;
+    _manifest[key] = info;
+    [self _markManifestDirtyLocked];
+    [self _unlock];
+    return YES;
+}
+
+/// Reads an entry: metadata under the lock, file content outside of it.
+- (HJKVStorageItem *)_itemForKey:(NSString *)key
+                       readValue:(BOOL)readValue
+                         readExt:(BOOL)readExt
+                    updateAccess:(BOOL)updateAccess {
+    return [self _itemForKey:key readValue:readValue checkValue:NO readExt:readExt updateAccess:updateAccess];
+}
+
+/// `checkValue`: without reading the value, still treat a missing data file as a miss (one stat call).
+- (HJKVStorageItem *)_itemForKey:(NSString *)key
+                       readValue:(BOOL)readValue
+                      checkValue:(BOOL)checkValue
+                         readExt:(BOOL)readExt
+                    updateAccess:(BOOL)updateAccess {
+    if (key.length == 0) return nil;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        [self _lock];
+        NSMutableDictionary *info = _manifest[key];
+        if (!info) {
+            [self _unlock];
+            return nil;
+        }
+        NSString *filename = info[kInfoFilename];
+        int64_t size = [info[kInfoSize] longLongValue];
+        int modTime = [info[kInfoModTime] intValue];
+        int accessTime = [info[kInfoAccessTime] intValue];
+        BOOL hasExtFlag = info[kInfoHasExt] != nil;
+        BOOL mayHaveExt = HJInfoMayHaveExt(info);
+        NSString *dataPath = [self _dataPathForKey:key info:info];
+        [self _unlock];
+
+        NSData *value = nil;
+        if (readValue) {
+            NSDataReadingOptions options = size > kMappedReadThreshold ? NSDataReadingMappedIfSafe : 0;
+            value = [NSData dataWithContentsOfFile:dataPath options:options error:NULL];
+        }
+        BOOL valueMissing = readValue ? (value == nil) : NO;
+        if (!readValue && checkValue) {
+            struct stat st;
+            valueMissing = stat(dataPath.fileSystemRepresentation, &st) != 0;
+        }
+        NSData *extendedData = nil;
+        if (readExt && mayHaveExt) {
+            extendedData = [NSData dataWithContentsOfFile:[self _extendedDataPathForKey:key]];
+        }
+
+        [self _lock];
+        if (_manifest[key] != info) {
+            // overwritten or removed while reading: try again with the current entry
+            [self _unlock];
+            continue;
+        }
+        if (valueMissing) {
+            // data file is gone: drop the stale entry
+            [self _removeEntryLocked:key info:info];
+            [self _unlock];
+            return nil;
+        }
+        if (readExt && !hasExtFlag) {
+            // entry from an older version: remember the answer, no more file checks next time
+            info[kInfoHasExt] = @(extendedData != nil);
+            [self _markManifestDirtyLocked];
+        }
+        if (updateAccess) {
+            accessTime = (int)time(NULL);
+            info[kInfoAccessTime] = @(accessTime);
+            [self _markManifestDirtyLocked];
+        }
+        [self _unlock];
+
+        HJKVStorageItem *item = [HJKVStorageItem new];
+        item.key = key;
+        item.filename = filename;
+        item.size = size > INT_MAX ? INT_MAX : (int)size;
+        item.modTime = modTime;
+        item.accessTime = accessTime;
+        item.extendedData = extendedData;
+        item.value = value;
+        return item;
+    }
+    return nil;
 }
 
 #pragma mark - Initializer
 
 - (void)dealloc {
-    UIBackgroundTaskIdentifier taskID = [_HJSharedApplication() beginBackgroundTaskWithExpirationHandler:^{}];
-    if (taskID != UIBackgroundTaskInvalid) {
-        [_HJSharedApplication() endBackgroundTask:taskID];
+    // persist pending manifest changes
+    if (_manifestDirty) {
+        UIApplication *app = _HJSharedApplication();
+        UIBackgroundTaskIdentifier taskID = [app beginBackgroundTaskWithExpirationHandler:^{}];
+        [self _writeManifestToDisk:_manifest];
+        if (taskID != UIBackgroundTaskInvalid) {
+            [app endBackgroundTask:taskID];
+        }
     }
+    pthread_mutex_destroy(&_lock);
+    pthread_mutex_destroy(&_flushLock);
 }
 
 - (instancetype)init {
@@ -448,35 +561,42 @@ static UIApplication *_HJSharedApplication(void) {
         NSLog(@"HJKVStorage init error: invalid type: %lu.", (unsigned long)type);
         return nil;
     }
-    
+
     self = [super init];
     _path = path.copy;
     _type = type;
     _dataPath = [path stringByAppendingPathComponent:kDataDirectoryName];
     _trashPath = [path stringByAppendingPathComponent:kTrashDirectoryName];
+    _tempPath = [path stringByAppendingPathComponent:kTempDirectoryName];
     _manifestPath = [path stringByAppendingPathComponent:kManifestFileName];
     _trashQueue = dispatch_queue_create("com.hj.cache.disk.trash", DISPATCH_QUEUE_SERIAL);
-    _manifestQueue = dispatch_queue_create("com.hj.cache.disk.manifest", DISPATCH_QUEUE_SERIAL);
+    _trashState = [_HJKVTrashState new];
     _fileManager = [NSFileManager new];
     _errorLogsEnabled = YES;
-    
+    // Fair lock: back-to-back removals (or writes) must not starve readers, and vice versa.
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    pthread_mutex_init(&_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+    pthread_mutex_init(&_flushLock, NULL);
+
     NSError *error = nil;
-    if (![_fileManager createDirectoryAtPath:path
-                 withIntermediateDirectories:YES
-                                  attributes:nil
-                                       error:&error] ||
-        ![_fileManager createDirectoryAtPath:[path stringByAppendingPathComponent:kDataDirectoryName]
-                 withIntermediateDirectories:YES
-                                  attributes:nil
-                                       error:&error] ||
-        ![_fileManager createDirectoryAtPath:[path stringByAppendingPathComponent:kTrashDirectoryName]
-                 withIntermediateDirectories:YES
-                                  attributes:nil
-                                       error:&error]) {
-        NSLog(@"HJKVStorage init error:%@", error);
-        return nil;
+    for (NSString *dir in @[path, _dataPath, _trashPath, _tempPath]) {
+        if (![_fileManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
+            NSLog(@"HJKVStorage init error:%@", error);
+            return nil;
+        }
     }
-    
+
+    // The file naming changed: wipe caches written by older versions once.
+    NSString *versionPath = [path stringByAppendingPathComponent:kStorageVersionFileName];
+    NSString *oldVersion = [NSString stringWithContentsOfFile:versionPath encoding:NSUTF8StringEncoding error:nil];
+    if (![oldVersion isEqualToString:kStorageVersion]) {
+        [self _reset];
+        [kStorageVersion writeToFile:versionPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+
     // 初始化 manifest
     if (![self _loadManifest]) {
         [self _reset];
@@ -485,8 +605,9 @@ static UIApplication *_HJSharedApplication(void) {
             return nil;
         }
     }
-    
+
     [self _fileEmptyTrashInBackground];
+    [self _removeStaleTempFilesInBackground];
     return self;
 }
 
@@ -507,221 +628,129 @@ static UIApplication *_HJSharedApplication(void) {
            extendedData:(nullable NSData *)extendedData {
     if (key.length == 0 || value.length == 0) return NO;
     if (_type == HJKVStorageTypeFile && filename.length == 0) return NO;
-    
-    if (filename.length) {
-        if (![self _fileWriteWithName:filename data:value]) return NO;
-        if (![self _manifestSaveWithKey:key value:value fileName:filename extendedData:extendedData]) {
-            [self _fileDeleteWithName:filename];
+
+    // the bytes are written without holding the lock
+    NSString *tempPath = [self _writeTempData:value];
+    if (!tempPath) return NO;
+    NSString *tempExtPath = nil;
+    if (extendedData) {
+        tempExtPath = [self _writeTempData:extendedData];
+        if (!tempExtPath) {
+            HJUnlink(tempPath);
             return NO;
         }
-        return YES;
-    } else {
-        if (_type != HJKVStorageTypeInline) {
-            NSString *filename = [self _manifestGetFilenameWithKey:key];
-            if (filename.length) [self _fileDeleteWithName:filename];
-        }
-        
-        // 直接保存到文件
-        NSString *filePath = [self _filePathForKey:key];
-        if (![value writeToFile:filePath atomically:YES]) return NO;
-        
-        return [self _manifestSaveWithKey:key value:value fileName:nil extendedData:extendedData];
     }
+    return [self _commitItemWithKey:key tempPath:tempPath size:(int64_t)value.length filename:filename tempExtPath:tempExtPath];
+}
+
+- (BOOL)saveItemWithKey:(NSString *)key
+             fileAtPath:(NSString *)path
+               moveFile:(BOOL)moveFile
+               filename:(nullable NSString *)filename
+           extendedData:(nullable NSData *)extendedData {
+    if (key.length == 0 || path.length == 0) return NO;
+    if (_type == HJKVStorageTypeFile && filename.length == 0) return NO;
+
+    // a rename when moving on the same volume, a clone (APFS) when copying: no bytes go through memory
+    NSString *tempPath = [self _newTempPath];
+    BOOL ok = moveFile ? [_fileManager moveItemAtPath:path toPath:tempPath error:NULL]
+                       : [_fileManager copyItemAtPath:path toPath:tempPath error:NULL];
+    if (!ok) return NO;
+
+    struct stat st;
+    if (stat(tempPath.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        [_fileManager removeItemAtPath:tempPath error:NULL];
+        return NO;
+    }
+    NSString *tempExtPath = nil;
+    if (extendedData) {
+        tempExtPath = [self _writeTempData:extendedData];
+        if (!tempExtPath) {
+            HJUnlink(tempPath);
+            return NO;
+        }
+    }
+    return [self _commitItemWithKey:key tempPath:tempPath size:(int64_t)st.st_size filename:filename tempExtPath:tempExtPath];
 }
 
 #pragma mark - Remove Items
 
 - (BOOL)removeItemForKey:(NSString *)key {
     if (key.length == 0) return NO;
-    switch (_type) {
-        case HJKVStorageTypeInline: {
-            return [self _manifestDeleteItemWithKey:key];
-        } break;
-        case HJKVStorageTypeFile:
-        case HJKVStorageTypeMixed: {
-            NSString *filename = [self _manifestGetFilenameWithKey:key];
-            if (filename.length) {
-                [self _fileDeleteWithName:filename];
-            } else {
-                // 删除直接存储的文件
-                NSString *filePath = [self _filePathForKey:key];
-                [_fileManager removeItemAtPath:filePath error:NULL];
-            }
-            return [self _manifestDeleteItemWithKey:key];
-        } break;
-        default: return NO;
-    }
+    [self _lock];
+    NSMutableDictionary *info = _manifest[key];
+    if (info) [self _removeEntryLocked:key info:info];
+    [self _unlock];
+    return YES;
 }
 
 - (BOOL)removeItemForKeys:(NSArray<NSString *> *)keys {
     if (keys.count == 0) return NO;
-    
-    switch (_type) {
-        case HJKVStorageTypeInline: {
-            return [self _manifestDeleteItemWithKeys:keys];
-        } break;
-        case HJKVStorageTypeFile:
-        case HJKVStorageTypeMixed: {
-            NSArray *filenames = [self _manifestGetFilenamesWithKeys:keys];
-            for (NSString *filename in filenames) {
-                [self _fileDeleteWithName:filename];
-            }
-            
-            // 删除直接存储的文件
-            for (NSString *key in keys) {
-                NSString *filePath = [self _filePathForKey:key];
-                [_fileManager removeItemAtPath:filePath error:NULL];
-            }
-            
-            return [self _manifestDeleteItemWithKeys:keys];
-        } break;
-        default: return NO;
+    [self _lock];
+    for (NSString *key in keys) {
+        NSMutableDictionary *info = _manifest[key];
+        if (info) [self _removeEntryLocked:key info:info];
     }
+    [self _unlock];
+    return YES;
 }
 
-- (BOOL)removeItemsLargerThanSize:(int)size  {
+- (BOOL)removeItemsLargerThanSize:(int)size {
     if (size == INT_MAX) return YES;
     if (size <= 0) return [self removeAllItems];
-    
-    switch (_type) {
-        case HJKVStorageTypeInline: {
-            // 获取需要删除的键
-            NSMutableArray *keysToDelete = [NSMutableArray new];
-            for (NSString *key in _manifest.allKeys) {
-                NSDictionary *itemInfo = _manifest[key];
-                int itemSize = [itemInfo[@"size"] intValue];
-                if (itemSize > size) {
-                    [keysToDelete addObject:key];
-                }
-            }
-            return [self removeItemForKeys:keysToDelete];
-        } break;
-        case HJKVStorageTypeFile:
-        case HJKVStorageTypeMixed: {
-            NSArray *filenames = [self _manifestGetFilenamesWithSizeLargerThan:size];
-            for (NSString *name in filenames) {
-                [self _fileDeleteWithName:name];
-            }
-            
-            // 获取需要删除的键
-            NSMutableArray *keysToDelete = [NSMutableArray new];
-            for (NSString *key in _manifest.allKeys) {
-                NSDictionary *itemInfo = _manifest[key];
-                int itemSize = [itemInfo[@"size"] intValue];
-                if (itemSize > size) {
-                    [keysToDelete addObject:key];
-                }
-            }
-            return [self removeItemForKeys:keysToDelete];
-        } break;
+
+    // each file is deleted exactly once, together with its entry
+    [self _lock];
+    for (NSString *key in _manifest.allKeys) {
+        NSMutableDictionary *info = _manifest[key];
+        if ([info[kInfoSize] longLongValue] > size) [self _removeEntryLocked:key info:info];
     }
-    return NO;
+    [self _unlock];
+    return YES;
 }
 
 - (BOOL)removeitemsEarlierThanTime:(int)time {
     if (time <= 0) return YES;
     if (time == INT_MAX) return [self removeAllItems];
-    
-    switch (_type) {
-        case HJKVStorageTypeInline: {
-            // 获取需要删除的键
-            NSMutableArray *keysToDelete = [NSMutableArray new];
-            for (NSString *key in _manifest.allKeys) {
-                NSDictionary *itemInfo = _manifest[key];
-                int accessTime = [itemInfo[@"last_access_time"] intValue];
-                if (accessTime < time) {
-                    [keysToDelete addObject:key];
-                }
-            }
-            return [self removeItemForKeys:keysToDelete];
-        } break;
-        case HJKVStorageTypeFile:
-        case HJKVStorageTypeMixed: {
-            NSArray *filenames = [self _manifestGetFilenamesWithTimeEarlierThan:time];
-            for (NSString *name in filenames) {
-                [self _fileDeleteWithName:name];
-            }
-            
-            // 获取需要删除的键
-            NSMutableArray *keysToDelete = [NSMutableArray new];
-            for (NSString *key in _manifest.allKeys) {
-                NSDictionary *itemInfo = _manifest[key];
-                int accessTime = [itemInfo[@"last_access_time"] intValue];
-                if (accessTime < time) {
-                    [keysToDelete addObject:key];
-                }
-            }
-            return [self removeItemForKeys:keysToDelete];
-        } break;
+
+    [self _lock];
+    for (NSString *key in _manifest.allKeys) {
+        NSMutableDictionary *info = _manifest[key];
+        if ([info[kInfoAccessTime] intValue] < time) [self _removeEntryLocked:key info:info];
     }
-    
-    return NO;
+    [self _unlock];
+    return YES;
 }
 
-- (BOOL)removeItemsToFitSize:(int)maxSize  {
+- (BOOL)removeItemsToFitSize:(int)maxSize {
     if (maxSize == INT_MAX) return YES;
     if (maxSize <= 0) return [self removeAllItems];
-    
-    int total = [self _manifestGetTotalItemSize];
-    if (total < 0) return NO;
-    if (total <= maxSize) return YES;
-    
-    NSArray *items = nil;
-    BOOL suc = NO;
-    do {
-        int perCount = 16;
-        items = [self _manifestGetItemSizeInfoOrderByTimeAscWithLimit:perCount];
-        for (HJKVStorageItem *item in items) {
-            if (total > maxSize) {
-                if (item.filename.length) {
-                    [self _fileDeleteWithName:item.filename];
-                } else {
-                    // 删除直接存储的文件
-                    NSString *filePath = [self _filePathForKey:item.key];
-                    [_fileManager removeItemAtPath:filePath error:NULL];
-                }
-                suc = [self _manifestDeleteItemWithKey:item.key];
-                total -= item.size;
-            } else {
-                break;
-            }
-            if (!suc) break;
+
+    [self _lock];
+    if (_totalSize > maxSize) {
+        // sort once, delete in memory, one deferred manifest write
+        for (NSString *key in [self _keysOrderByAccessTimeAscLocked]) {
+            if (_totalSize <= maxSize) break;
+            [self _removeEntryLocked:key info:_manifest[key]];
         }
-    } while (total > maxSize && items.count > 0 && suc);
-    return suc;
+    }
+    [self _unlock];
+    return YES;
 }
 
 - (BOOL)removeItemsToFitCount:(int)maxCount {
     if (maxCount == INT_MAX) return YES;
     if (maxCount <= 0) return [self removeAllItems];
-    
-    int total = [self _manifestGetTotalItemCount];
-    if (total < 0) return NO;
-    if (total <= maxCount) return YES;
-    
-    NSArray *items = nil;
-    BOOL suc = NO;
-    do {
-        int perCount = 16;
-        items = [self _manifestGetItemSizeInfoOrderByTimeAscWithLimit:perCount];
-        for (HJKVStorageItem *item in items) {
-            if (total > maxCount) {
-                if (item.filename.length) {
-                    [self _fileDeleteWithName:item.filename];
-                } else {
-                    // 删除直接存储的文件
-                    NSString *filePath = [self _filePathForKey:item.key];
-                    [_fileManager removeItemAtPath:filePath error:NULL];
-                }
-                suc = [self _manifestDeleteItemWithKey:item.key];
-                total--;
-            } else {
-                break;
-            }
-            if (!suc) break;
+
+    [self _lock];
+    if ((int)_manifest.count > maxCount) {
+        for (NSString *key in [self _keysOrderByAccessTimeAscLocked]) {
+            if ((int)_manifest.count <= maxCount) break;
+            [self _removeEntryLocked:key info:_manifest[key]];
         }
-    } while (total > maxCount && items.count > 0 && suc);
-    return suc;
+    }
+    [self _unlock];
+    return YES;
 }
 
 - (BOOL)removeAllItems {
@@ -731,134 +760,72 @@ static UIApplication *_HJSharedApplication(void) {
 
 - (void)removeAllItemsWithProgressBlock:(nullable void(^)(int removeCount, int totalCount))progress
                                endBlock:(nullable void(^)(BOOL error))end {
-    int total = [self _manifestGetTotalItemCount];
+    [self _lock];
+    NSArray<NSString *> *keys = _manifest.allKeys;
+    [self _unlock];
+
+    int total = (int)keys.count;
     if (total <= 0) {
-        if (end) end(total < 0);
-    } else {
-        int left = total;
-        int perCount = 32;
-        NSArray *items = nil;
-        BOOL suc = NO;
-        do {
-            items = [self _manifestGetItemSizeInfoOrderByTimeAscWithLimit:perCount];
-            for (HJKVStorageItem *item in items) {
-                if (left > 0) {
-                    if (item.filename.length) {
-                        [self _fileDeleteWithName:item.filename];
-                    } else {
-                        // 删除直接存储的文件
-                        NSString *filePath = [self _filePathForKey:item.key];
-                        [_fileManager removeItemAtPath:filePath error:NULL];
-                    }
-                    suc = [self _manifestDeleteItemWithKey:item.key];
-                    left--;
-                } else {
-                    break;
-                }
-                if (!suc) break;
-            }
-            if (progress) progress(total - left, total);
-        } while (left > 0 && items.count > 0 && suc);
-        if (end) end(!suc);
+        if (end) end(NO);
+        return;
     }
+
+    // the callbacks run without the lock held, so they may use the storage
+    int removed = 0;
+    for (NSString *key in keys) {
+        [self _lock];
+        NSMutableDictionary *info = _manifest[key];
+        if (info) [self _removeEntryLocked:key info:info];
+        [self _unlock];
+        removed++;
+        if (progress && removed % 32 == 0) progress(removed, total);
+    }
+    if (progress && removed % 32 != 0) progress(removed, total);
+    if (end) end(NO);
 }
 
 #pragma mark - Get Items
 
 - (nullable HJKVStorageItem *)getItemForKey:(NSString *)key {
-    if (key.length == 0) return nil;
-    
-    HJKVStorageItem *item = [self _manifestGetItemWithKey:key excludeInlineData:NO];
-    if (item) {
-        [self _manifestUpdateAccessTimeWithKey:key];
-        if (item.filename.length) {
-            item.value = [self _fileReadWithName:item.filename];
-            if (!item.value) {
-                [self _manifestDeleteItemWithKey:key];
-                item = nil;
-            }
-        }
-    }
-    return item;
+    return [self _itemForKey:key readValue:YES readExt:YES updateAccess:YES];
 }
 
 - (nullable HJKVStorageItem *)getItemInfoForKey:(NSString *)key {
-    if (key.length == 0) return nil;
-    HJKVStorageItem *item = [self _manifestGetItemWithKey:key excludeInlineData:YES];
-    return item;
+    return [self _itemForKey:key readValue:NO readExt:YES updateAccess:NO];
+}
+
+- (nullable NSData *)getItemExtendedDataForKey:(NSString *)key {
+    return [self _itemForKey:key readValue:NO checkValue:YES readExt:YES updateAccess:YES].extendedData;
 }
 
 - (nullable NSData *)getItemValueForKey:(NSString *)key {
-    if (key.length == 0) return nil;
-    
-    NSData *value = nil;
-    switch (_type) {
-        case HJKVStorageTypeFile: {
-            NSString *filename = [self _manifestGetFilenameWithKey:key];
-            if (filename.length) {
-                value = [self _fileReadWithName:filename];
-                if (!value) {
-                    [self _manifestDeleteItemWithKey:key];
-                    value = nil;
-                }
-            }
-        } break;
-        case HJKVStorageTypeInline: {
-            value = [self _manifestGetValueWithKey:key];
-        } break;
-        case HJKVStorageTypeMixed: {
-            NSString *filename = [self _manifestGetFilenameWithKey:key];
-            if (filename.length) {
-                value = [self _fileReadWithName:filename];
-                if (!value) {
-                    [self _manifestDeleteItemWithKey:key];
-                    value = nil;
-                }
-            } else {
-                value = [self _manifestGetValueWithKey:key];
-            }
-        } break;
-    }
-    if (value) {
-        [self _manifestUpdateAccessTimeWithKey:key];
-    }
-    return value;
+    return [self _itemForKey:key readValue:YES readExt:NO updateAccess:YES].value;
 }
 
 - (nullable NSArray<HJKVStorageItem *> *)getItemsForKeys:(NSArray<NSString *> *)keys {
     if (keys.count == 0) return nil;
-    
-    NSMutableArray *items = [self _manifestGetItemWithKeys:keys excludeInlineData:NO];
-    if (_type != HJKVStorageTypeInline) {
-        for (NSInteger i = 0, max = items.count; i < max; i++) {
-            HJKVStorageItem *item = items[i];
-            if (item.filename.length) {
-                item.value = [self _fileReadWithName:item.filename];
-                if (!item.value) {
-                    if (item.key) [self _manifestDeleteItemWithKey:item.key];
-                    [items removeObjectAtIndex:i];
-                    i--;
-                    max--;
-                }
-            }
-        }
-    }
-    if (items.count > 0) {
-        // 更新访问时间
-        for (NSString *key in keys) {
-            [self _manifestUpdateAccessTimeWithKey:key];
-        }
+
+    NSMutableArray *items = [NSMutableArray new];
+    for (NSString *key in keys) {
+        HJKVStorageItem *item = [self getItemForKey:key];
+        if (item) [items addObject:item];
     }
     return items.count ? items : nil;
 }
 
 - (nullable NSArray<HJKVStorageItem *> *)getItemInfoForKeys:(NSArray<NSString *> *)keys {
     if (keys.count == 0) return nil;
-    return [self _manifestGetItemWithKeys:keys excludeInlineData:YES];
+
+    NSMutableArray *items = [NSMutableArray new];
+    for (NSString *key in keys) {
+        HJKVStorageItem *item = [self getItemInfoForKey:key];
+        if (item) [items addObject:item];
+    }
+    return items;
 }
 
 - (nullable NSDictionary<NSString *, NSData *> *)getItemValueForKeys:(NSArray<NSString *> *)keys {
-    NSMutableArray *items = (NSMutableArray *)[self getItemsForKeys:keys];
+    NSArray *items = [self getItemsForKeys:keys];
     NSMutableDictionary *kv = [NSMutableDictionary new];
     for (HJKVStorageItem *item in items) {
         if (item.key && item.value) {
@@ -872,15 +839,24 @@ static UIApplication *_HJSharedApplication(void) {
 
 - (BOOL)itemExistForKey:(NSString *)key {
     if (key.length == 0) return NO;
-    return [self _manifestGetItemCountWithKey:key] > 0;
+    [self _lock];
+    BOOL exists = _manifest[key] != nil;
+    [self _unlock];
+    return exists;
 }
 
 - (int)getItemsCount {
-    return [self _manifestGetTotalItemCount];
+    [self _lock];
+    int count = (int)_manifest.count;
+    [self _unlock];
+    return count;
 }
 
 - (int)getItemsSize {
-    return [self _manifestGetTotalItemSize];
+    [self _lock];
+    int64_t total = _totalSize;
+    [self _unlock];
+    return total > INT_MAX ? INT_MAX : (int)total;
 }
 
 @end

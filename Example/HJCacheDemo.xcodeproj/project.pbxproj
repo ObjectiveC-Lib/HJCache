@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		556A909C30C126B500DAF2F0 /* SceneDelegate.m in Sources */ = {isa = PBXBuildFile; fileRef = 556A909B30C126B500DAF2F0 /* SceneDelegate.m */; };
 		55A8115D2229052900226AE5 /* AppDelegate.m in Sources */ = {isa = PBXBuildFile; fileRef = 55A8115C2229052900226AE5 /* AppDelegate.m */; };
 		55A811602229052900226AE5 /* ViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 55A8115F2229052900226AE5 /* ViewController.m */; };
 		55A811632229052900226AE5 /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 55A811612229052900226AE5 /* Main.storyboard */; };
@@ -21,6 +22,8 @@
 /* Begin PBXFileReference section */
 		02C4BB0DC2539B78E7795216 /* Pods-HJCacheDemo.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-HJCacheDemo.release.xcconfig"; path = "Target Support Files/Pods-HJCacheDemo/Pods-HJCacheDemo.release.xcconfig"; sourceTree = "<group>"; };
 		422B3ECD79945D9BFED4AC96 /* Pods_HJCacheDemo.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_HJCacheDemo.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		556A909A30C126B400DAF2F0 /* SceneDelegate.h */ = {isa = PBXFileReference; path = SceneDelegate.h; sourceTree = "<group>"; };
+		556A909B30C126B500DAF2F0 /* SceneDelegate.m */ = {isa = PBXFileReference; path = SceneDelegate.m; sourceTree = "<group>"; };
 		55A811582229052900226AE5 /* HJCacheDemo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HJCacheDemo.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		55A8115B2229052900226AE5 /* AppDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AppDelegate.h; sourceTree = "<group>"; };
 		55A8115C2229052900226AE5 /* AppDelegate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AppDelegate.m; sourceTree = "<group>"; };
@@ -80,6 +83,8 @@
 				55A811662229052B00226AE5 /* LaunchScreen.storyboard */,
 				55A811692229052B00226AE5 /* Info.plist */,
 				55A8116A2229052B00226AE5 /* main.m */,
+				556A909A30C126B400DAF2F0 /* SceneDelegate.h */,
+				556A909B30C126B500DAF2F0 /* SceneDelegate.m */,
 			);
 			path = HJCacheDemo;
 			sourceTree = "<group>";
@@ -220,6 +225,7 @@
 				55A811602229052900226AE5 /* ViewController.m in Sources */,
 				55A8116B2229052B00226AE5 /* main.m in Sources */,
 				55A8115D2229052900226AE5 /* AppDelegate.m in Sources */,
+				556A909C30C126B500DAF2F0 /* SceneDelegate.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -296,7 +302,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 9.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -349,7 +355,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 9.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
@@ -365,7 +371,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = LJS52UBL9T;
 				INFOPLIST_FILE = HJCacheDemo/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 9.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -384,7 +390,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = NEZTKDYA56;
 				INFOPLIST_FILE = HJCacheDemo/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 9.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

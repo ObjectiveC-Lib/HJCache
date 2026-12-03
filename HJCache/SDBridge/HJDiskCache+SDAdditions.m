@@ -12,6 +12,7 @@
 @property (nonatomic, strong, nullable) SDImageCacheConfig *sd_config;
 
 - (NSString *)_filenameForKey:(NSString *)key;
+- (nullable NSData *)_extendedDataForKey:(NSString *)key;
 @end
 
 
@@ -57,13 +58,14 @@
 }
 
 - (NSData *)extendedDataForKey:(NSString *)key {
-    id<NSObject, NSCoding> object = (id<NSObject, NSCoding>)[self objectForKey:key];
-    return [self.class getExtendedDataFromObject:object];
+    // read the extended data alone, not the image data it belongs to
+    return [self _extendedDataForKey:key];
 }
 
 - (void)setExtendedData:(NSData *)extendedData forKey:(NSString *)key {
     id<NSObject, NSCoding> object = (id<NSObject, NSCoding>)[self objectForKey:key];
-    [self.class setExtendedData:nil toObject:object];
+    if (!object) return;
+    [self.class setExtendedData:extendedData toObject:object];
     [self setObject:object forKey:key];
 }
 
@@ -79,8 +81,9 @@
     NSTimeInterval ageLimit = self.sd_config.maxDiskAge;
     NSUInteger sizeLimit = self.sd_config.maxDiskSize;
     
-    [self trimToAge:ageLimit];
-    [self trimToCost:sizeLimit];
+    // In SDWebImage 0 (or a negative age) means "no limit"; in HJDiskCache it would wipe everything.
+    if (ageLimit > 0) [self trimToAge:ageLimit];
+    if (sizeLimit > 0) [self trimToCost:sizeLimit];
 }
 
 - (NSString *)cachePathForKey:(NSString *)key {
@@ -88,7 +91,8 @@
     if (!filename) {
         return nil;
     }
-    return [self.path stringByAppendingPathComponent:filename];
+    // files live in the "data" directory of HJKVStorage
+    return [[self.path stringByAppendingPathComponent:@"data"] stringByAppendingPathComponent:filename];
 }
 
 - (NSInteger)totalSize {
