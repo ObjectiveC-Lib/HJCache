@@ -20,6 +20,20 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Runs block(0..<iterations) on min(iterations, 8) worker threads and waits. Like dispatch_apply, but built on
+/// dispatch_group_async, which Thread Sanitizer models fully (it reports false races on the block captures of
+/// dispatch_apply).
+static inline void HJTestConcurrently(size_t iterations, void (^block)(size_t i)) {
+    dispatch_group_t group = dispatch_group_create();
+    const size_t workers = iterations < 8 ? iterations : 8;
+    for (size_t w = 0; w < workers; w++) {
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (size_t i = w; i < iterations; i += workers) block(i);
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+}
+
 @interface HJCacheTestCase : XCTestCase
 
 /// A fresh, empty directory for every test. It is removed in tearDown.
@@ -30,6 +44,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Sorted file names inside a directory (empty array if it does not exist).
 - (NSArray<NSString *> *)filesAtPath:(NSString *)path;
+
+/// Makes every storage's tmp/ directory under `path` read only (writes of files then fail) or writable again.
+- (void)setTempDirectoriesUnder:(NSString *)path writable:(BOOL)writable;
 
 /// Spins the run loop until `condition` is true or the timeout expires. Returns the final value of `condition`.
 - (BOOL)waitUntil:(BOOL (^)(void))condition timeout:(NSTimeInterval)timeout;

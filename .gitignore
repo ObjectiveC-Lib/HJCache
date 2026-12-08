@@ -3,6 +3,19 @@
 #
 # gitignore contributors: remember to update Global/Xcode.gitignore, Objective-C.gitignore & Swift.gitignore
 
+## pbxproj
+Example/*.xcodeproj/xcuserdata
+Example/*.xcworkspace
+Example/*.xcworkspace/*
+Example/*.xcworkspace/xcuserdata
+Example/*.pbxproj
+
+Example-Swift/*.xcodeproj/xcuserdata
+Example-Swift/*.xcworkspace
+Example-Swift/*.xcworkspace/*
+Example-Swift/*.xcworkspace/xcuserdata
+Example-Swift/*.pbxproj
+
 ## Build generated
 build/
 DerivedData/
@@ -36,11 +49,6 @@ xcuserdata/
 # https://guides.cocoapods.org/using/using-cocoapods.html#should-i-check-the-pods-directory-into-source-control
 #
 # Pods/
-Example/*.xcodeproj/xcuserdata
-Example/*.xcworkspace
-Example/*.xcworkspace/*
-Example/*.xcworkspace/xcuserdata
-
 Example/Podfile.lock
 Example/Pods/*
 Example/Pods
@@ -68,8 +76,6 @@ fastlane/test_output
 #
 # After new code Injection tools there's a generated folder /iOSInjectionProject
 # https://github.com/johnno1962/injectionforxcode
-
-iOSInjectionProject/
 
 # Swift Package Manager
 .build/

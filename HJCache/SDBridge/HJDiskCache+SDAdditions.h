@@ -19,7 +19,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// This allow user who prefer HJDiskCache to be used as SDWebImage's custom disk cache
+/// This allow user who prefer HJDiskCache to be used as SDWebImage's custom disk cache.
+///
+/// Data is stored as is (entries archived by earlier versions are still read): the file at
+/// `cachePathForKey:` is the image data. `cachePathForKey:` is nil for a small value stored in the database.
+/// Use the SDDiskCache methods only on such a cache: HJDiskCache's `objectForKey:` expects archived objects.
+/// `removeExpiredData` applies `maxDiskAge` (from the last access) and `maxDiskSize`; 0 means no limit.
 @interface HJDiskCache (SDAdditions) <SDDiskCache>
 
 @end

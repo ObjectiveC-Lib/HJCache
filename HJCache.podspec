@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name         = 'HJCache'
-  s.version      = '2.1.0'
+  s.version      = '3.0.0'
   
   s.ios.deployment_target = '11.0'
   
@@ -17,18 +17,19 @@ Pod::Spec.new do |s|
   s.default_subspec = 'Core'
   
   s.subspec 'Core' do |core|
-    core.source_files = 'HJCache/Core/*.{h,m}'
+    core.source_files = 'HJCache/Core/*.{h,m}', 'HJCache/PrivateHeaders/*.h'
+    core.private_header_files = 'HJCache/PrivateHeaders/*.h'
   end
   
   s.subspec 'Default' do |default|
     default.source_files = 'HJCache/Default/*.{h,m}'
-    default.framework = 'Photos', 'AVFoundation', 'ImageIO'
+    default.framework = 'Photos', 'AVFoundation', 'ImageIO', 'MobileCoreServices'
     default.dependency 'HJCache/Core'
   end
   
   s.subspec 'SDBridge' do |sdbridge|
     sdbridge.source_files = 'HJCache/SDBridge/*.{h,m}'
     sdbridge.dependency 'HJCache/Core'
-    sdbridge.dependency 'SDWebImage'
+    sdbridge.dependency 'SDWebImage', '~> 5.1' # the same minimum as Package.swift (from: 5.1.0)
   end
 end

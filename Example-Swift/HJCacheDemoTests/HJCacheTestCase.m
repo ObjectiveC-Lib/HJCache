@@ -4,6 +4,7 @@
 //
 
 #import "HJCacheTestCase.h"
+#import <sys/stat.h>
 
 @implementation HJCacheTestCase {
     NSString *_workDir;
@@ -36,6 +37,16 @@
 - (NSArray<NSString *> *)filesAtPath:(NSString *)path {
     NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:path error:nil];
     return [files sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+}
+
+- (void)setTempDirectoriesUnder:(NSString *)path writable:(BOOL)writable {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *rel in [fm subpathsAtPath:path]) {
+        if (![rel.lastPathComponent isEqualToString:@"tmp"]) continue;
+        NSString *full = [path stringByAppendingPathComponent:rel];
+        BOOL dir = NO;
+        if ([fm fileExistsAtPath:full isDirectory:&dir] && dir) chmod(full.fileSystemRepresentation, writable ? 0755 : 0555);
+    }
 }
 
 - (BOOL)waitUntil:(BOOL (^)(void))condition timeout:(NSTimeInterval)timeout {
