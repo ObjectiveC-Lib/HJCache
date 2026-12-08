@@ -6,7 +6,7 @@
 //  Products
 //  --------
 //  HJCache          Core: HJMemoryCache / HJDiskCache / HJKVStorage / HJCommonCache
-//  HJCacheDefault   Core + HJImageCache / HJVideoCache
+//  HJCacheDefault   Core + HJImageCache / HJVideoCache / HJResourceCache
 //  HJCacheSDBridge  Core + SDWebImage bridge (HJCommonCache as an SDImageCache)
 //
 //  The CocoaPods layout (HJCache/Core, HJCache/Default, HJCache/SDBridge) is kept as is,
@@ -33,6 +33,8 @@ let package = Package(
             name: "HJCache",
             path: "HJCache/Core",
             publicHeadersPath: ".",
+            // private headers (e.g. HJMemoryCache+Private.h): outside the public headers, found by file name
+            cSettings: [.headerSearchPath("../PrivateHeaders")],
             linkerSettings: [
                 .linkedFramework("UIKit"),
                 .linkedFramework("QuartzCore"),
@@ -50,6 +52,7 @@ let package = Package(
                 .linkedFramework("Photos"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("MobileCoreServices"),
             ]
         ),
         // SDWebImage bridge

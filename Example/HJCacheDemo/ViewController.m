@@ -78,20 +78,20 @@
         NSLog(@"✗ File 类型存储创建失败");
     }
     
-    // 测试 Inline 类型（数据直接存储在文件中）
-    NSLog(@"\n测试 HJKVStorageTypeInline...");
-    NSString *inlineTempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"HJCacheInlineTest"];
+    // 测试 SQLite 类型（数据以 blob 形式存储在数据库中）
+    NSLog(@"\n测试 HJKVStorageTypeSQLite...");
+    NSString *inlineTempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"HJCacheSQLiteTest"];
     if ([fileManager fileExistsAtPath:inlineTempDir]) {
         [fileManager removeItemAtPath:inlineTempDir error:nil];
     }
     
-    HJKVStorage *inlineStorage = [[HJKVStorage alloc] initWithPath:inlineTempDir type:HJKVStorageTypeInline];
+    HJKVStorage *inlineStorage = [[HJKVStorage alloc] initWithPath:inlineTempDir type:HJKVStorageTypeSQLite];
     if (inlineStorage) {
-        NSLog(@"✓ Inline 类型存储创建成功");
+        NSLog(@"✓ SQLite 类型存储创建成功");
         
         // 测试保存数据
         NSString *testKey2 = @"test_key2";
-        NSData *testData2 = [@"Hello, Inline Mode!" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *testData2 = [@"Hello, SQLite Mode!" dataUsingEncoding:NSUTF8StringEncoding];
         BOOL saveResult2 = [inlineStorage saveItemWithKey:testKey2 value:testData2];
         NSLog(@"保存数据: %@", saveResult2 ? @"✓ 成功" : @"✗ 失败");
         
@@ -104,7 +104,7 @@
             NSLog(@"读取数据: ✗ 失败");
         }
     } else {
-        NSLog(@"✗ Inline 类型存储创建失败");
+        NSLog(@"✗ SQLite 类型存储创建失败");
     }
     
     // 测试 Mixed 类型
@@ -150,7 +150,7 @@
     textView.textColor = [UIColor blackColor];
     textView.font = [UIFont systemFontOfSize:12];
     textView.editable = NO;
-    textView.text = @"HJKVStorage 测试已完成！\n\n请查看控制台输出以获取详细的测试结果。\n\n测试内容包括：\n• HJKVStorageTypeFile 类型功能\n• HJKVStorageTypeInline 类型功能\n• HJKVStorageTypeMixed 类型功能\n• 基本的增删改查操作\n• 统计信息获取\n\n所有测试都基于 NSFileManager 实现。";
+    textView.text = @"HJKVStorage 测试已完成！\n\n请查看控制台输出以获取详细的测试结果。\n\n测试内容包括：\n• HJKVStorageTypeFile 类型功能\n• HJKVStorageTypeSQLite 类型功能\n• HJKVStorageTypeMixed 类型功能\n• 基本的增删改查操作\n• 统计信息获取\n\n索引保存在 SQLite 中，大数据存为文件。";
     
     [self.view addSubview:textView];
 }

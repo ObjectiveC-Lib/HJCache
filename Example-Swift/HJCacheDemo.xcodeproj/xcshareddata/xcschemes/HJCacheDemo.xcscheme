@@ -64,12 +64,12 @@
       <BuildableProductRunnable
          runnableDebuggingMode = "0">
          <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "5547A16B30C69B2D0055B128"
-               BuildableName = "HJCacheDemo.app"
-               BlueprintName = "HJCacheDemo"
-               ReferencedContainer = "container:HJCacheDemo.xcodeproj">
-            </BuildableReference>
+            BuildableIdentifier = "primary"
+            BlueprintIdentifier = "5547A16B30C69B2D0055B128"
+            BuildableName = "HJCacheDemo.app"
+            BlueprintName = "HJCacheDemo"
+            ReferencedContainer = "container:HJCacheDemo.xcodeproj">
+         </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
    <ProfileAction
@@ -81,12 +81,12 @@
       <BuildableProductRunnable
          runnableDebuggingMode = "0">
          <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "5547A16B30C69B2D0055B128"
-               BuildableName = "HJCacheDemo.app"
-               BlueprintName = "HJCacheDemo"
-               ReferencedContainer = "container:HJCacheDemo.xcodeproj">
-            </BuildableReference>
+            BuildableIdentifier = "primary"
+            BlueprintIdentifier = "5547A16B30C69B2D0055B128"
+            BuildableName = "HJCacheDemo.app"
+            BlueprintName = "HJCacheDemo"
+            ReferencedContainer = "container:HJCacheDemo.xcodeproj">
+         </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>
    <AnalyzeAction
