@@ -6,6 +6,19 @@
 #import "HJCacheTestCase.h"
 #import <sys/stat.h>
 
+@implementation HJCacheDeallocProbe
+- (void)dealloc {
+    if (_onDealloc) _onDealloc();
+}
+@end
+
+@protocol HJTestProcessLock <NSObject> // _HJKVProcessLock
++ (instancetype)lockInDirectory:(NSString *)directory;
+- (BOOL)lock;
+- (void)unlock;
+- (void)relinquish;
+@end
+
 @implementation HJCacheTestCase {
     NSString *_workDir;
 }
@@ -13,6 +26,7 @@
 - (void)setUp {
     [super setUp];
     self.continueAfterFailure = YES;
+    UIApplication.sharedApplication.idleTimerDisabled = YES; // a device that locks itself puts the app in the background
     NSString *name = [@"HJCacheTests-" stringByAppendingString:[NSUUID UUID].UUIDString];
     _workDir = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
     [[NSFileManager defaultManager] createDirectoryAtPath:_workDir
@@ -104,6 +118,22 @@
         pixels[i] = (uint8_t)(seed >> 24);
     }
     return [self imageFromContext:context];
+}
+
+- (void)holdProcessLockOf:(NSString *)path forSeconds:(NSTimeInterval)seconds {
+    char real[PATH_MAX];
+    XCTAssertTrue(realpath(path.fileSystemRepresentation, real) != NULL);
+    id<HJTestProcessLock> lock = [(Class<HJTestProcessLock>)NSClassFromString(@"_HJKVProcessLock") lockInDirectory:@(real)];
+    XCTAssertNotNil(lock);
+    dispatch_semaphore_t held = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        XCTAssertTrue([lock lock]);
+        dispatch_semaphore_signal(held);
+        [NSThread sleepForTimeInterval:seconds];
+        [lock unlock];
+        [lock relinquish];
+    });
+    dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
 }
 
 @end

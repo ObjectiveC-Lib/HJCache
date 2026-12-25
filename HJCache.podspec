@@ -1,8 +1,8 @@
 Pod::Spec.new do |s|
   s.name         = 'HJCache'
-  s.version      = '3.0.0'
+  s.version      = '3.1.0'
   
-  s.ios.deployment_target = '11.0'
+  s.ios.deployment_target = '15.0'
   
   s.summary      = 'High performance cache framework for iOS'
   s.homepage     = 'https://github.com/ObjectiveC-Lib/HJCache'
@@ -19,17 +19,19 @@ Pod::Spec.new do |s|
   s.subspec 'Core' do |core|
     core.source_files = 'HJCache/Core/*.{h,m}', 'HJCache/PrivateHeaders/*.h'
     core.private_header_files = 'HJCache/PrivateHeaders/*.h'
+    core.resource_bundles = { 'HJCache_Privacy' => 'HJCache/Core/PrivacyInfo.xcprivacy' }
   end
   
   s.subspec 'Default' do |default|
     default.source_files = 'HJCache/Default/*.{h,m}'
-    default.framework = 'Photos', 'AVFoundation', 'ImageIO', 'MobileCoreServices'
+    default.framework = 'Photos', 'AVFoundation', 'ImageIO', 'UniformTypeIdentifiers'
     default.dependency 'HJCache/Core'
+    default.resource_bundles = { 'HJCacheDefault_Privacy' => 'HJCache/Default/PrivacyInfo.xcprivacy' }
   end
   
   s.subspec 'SDBridge' do |sdbridge|
     sdbridge.source_files = 'HJCache/SDBridge/*.{h,m}'
     sdbridge.dependency 'HJCache/Core'
-    sdbridge.dependency 'SDWebImage', '~> 5.1' # the same minimum as Package.swift (from: 5.1.0)
+    sdbridge.dependency 'SDWebImage', '~> 5.4' # the same minimum as Package.swift (from: 5.4.0): sd_extendedObject
   end
 end

@@ -4,6 +4,7 @@
 //
 
 #import "HJCacheTestCase.h"
+#import <objc/runtime.h>
 #import <ImageIO/ImageIO.h>
 #import <stdatomic.h>
 #if __has_include(<HJCache/HJResourceCache.h>)
@@ -68,10 +69,409 @@
 }
 @end
 
+@interface HJTestMediaAsset : NSObject
+@property PHAssetMediaType mediaType;
+@end
+
+@implementation HJTestMediaAsset
+@end
+
+@interface HJDeferredAssetCache : HJResourceCache
+@property (copy) void (^imageResult)(NSData *, NSString *);
+@property (copy) void (^videoResult)(NSString *, NSString *, BOOL, NSURL *);
+@end
+
+@implementation HJDeferredAssetCache
+- (void)_requestImageDataForAsset:(PHAsset *)asset handler:(void (^)(NSData *, NSString *))handler {
+    self.imageResult = handler;
+}
+- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *, NSString *, BOOL, NSURL *))handler {
+    self.videoResult = handler;
+}
+@end
+
+/// Hands the requests to Photos to an array of the test, which so does not depend on the cache being alive.
+@interface HJReleasedAssetCache : HJResourceCache
+@property (nonatomic, strong) NSMutableArray *requests;
+@end
+
+@implementation HJReleasedAssetCache
+- (void)_requestImageDataForAsset:(PHAsset *)asset handler:(void (^)(NSData *, NSString *))handler {
+    [self.requests addObject:[handler copy]];
+}
+- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *, NSString *, BOOL, NSURL *))handler {
+    [self.requests addObject:[handler copy]];
+}
+@end
+
+@interface HJDiskCache (HJTestRawValue)
+- (BOOL)_setValue:(NSData *)value filename:(NSString *)filename extendedData:(NSData *)extendedData forKey:(NSString *)key;
+@end
+
+@interface HJResourceCache (HJTestStore)
+- (BOOL)_storeValue:(NSData *)value filePath:(NSString *)filePath moveFile:(BOOL)moveFile forKey:(NSString *)key
+               type:(HJResourceType)type ext:(NSString *)ext extendedData:(NSData *)extendedData sequence:(uint64_t)sequence;
+@end
+
+/// Runs `afterStore` once a resource is stored: for a move, between the copy and the removal of the source.
+@interface HJInterruptedMoveCache : HJResourceCache
+@property (nonatomic, copy) dispatch_block_t afterStore;
+@end
+
+@implementation HJInterruptedMoveCache
+- (BOOL)_storeValue:(NSData *)value filePath:(NSString *)filePath moveFile:(BOOL)moveFile forKey:(NSString *)key
+               type:(HJResourceType)type ext:(NSString *)ext extendedData:(NSData *)extendedData sequence:(uint64_t)sequence {
+    BOOL ok = [super _storeValue:value filePath:filePath moveFile:moveFile forKey:key type:type ext:ext extendedData:extendedData sequence:sequence];
+    dispatch_block_t block = self.afterStore;
+    self.afterStore = nil;
+    if (block) block();
+    return ok;
+}
+@end
+
+#import <sqlite3.h>
+#import <unistd.h>
+
 @interface HJResourceCacheTests : HJCacheTestCase
 @end
 
 @implementation HJResourceCacheTests
+
+- (void)testDeferredImageAssetDoesNotOverwriteANewerWrite {
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    NSData *earlier = [self dataOfLength:64 seed:1];
+    NSData *later = [self dataOfLength:64 seed:2];
+    XCTestExpectation *finished = [self expectationWithDescription:@"asset completed"];
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+        XCTAssertTrue(success);
+        [finished fulfill];
+    }];
+    [cache setData:later forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:nil];
+    cache.imageResult(earlier, nil);
+    cache.imageResult = nil;
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], later);
+}
+
+/// A write that stored nothing must not take an earlier pending one with it.
+- (void)testFailedAssetKeepsAnEarlierPendingImage {
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+    HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    XCTestExpectation *failed = [self expectationWithDescription:@"asset failed"];
+    XCTestExpectation *stored = [self expectationWithDescription:@"image stored"];
+    dispatch_semaphore_t gate = image.gate;
+    [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL success) {
+        XCTAssertTrue(success);
+        [stored fulfill];
+    }];
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+        XCTAssertFalse(success);
+        [failed fulfill];
+    }];
+    cache.imageResult(nil, nil);
+    cache.imageResult = nil;
+    [self waitForExpectations:@[failed] timeout:5];
+    dispatch_semaphore_signal(gate);
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertNotNil([cache dataForKey:@"k" type:HJResourceTypeImage]);
+}
+
+/// The asset is stored while a later image is still encoding: it neither takes that image out of memory nor wins.
+- (void)testPendingAssetDoesNotReplaceALaterImage {
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+    HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    NSData *earlier = [self dataOfLength:64 seed:1];
+    XCTestExpectation *assetDone = [self expectationWithDescription:@"asset completed"];
+    XCTestExpectation *imageDone = [self expectationWithDescription:@"image stored"];
+    dispatch_semaphore_t gate = image.gate;
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+        XCTAssertTrue(success);
+        [assetDone fulfill];
+    }];
+    [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL success) {
+        XCTAssertTrue(success);
+        [imageDone fulfill];
+    }];
+    cache.imageResult(earlier, nil);
+    cache.imageResult = nil;
+    [self waitForExpectations:@[assetDone] timeout:5];
+    XCTAssertTrue([cache imageForKey:@"k"] == image);
+    dispatch_semaphore_signal(gate);
+    [self waitForExpectations:@[imageDone] timeout:5];
+    NSData *stored = [cache dataForKey:@"k" type:HJResourceTypeImage];
+    XCTAssertNotNil(stored);
+    XCTAssertNotEqualObjects(stored, earlier);
+}
+
+/// Two assets of one key delivered out of order: the later call wins; if it fails, the earlier one is kept.
+- (void)testAssetsDeliveredOutOfOrder {
+    for (NSNumber *laterFails in @[@NO, @YES]) {
+        NSString *name = [@"assets" stringByAppendingString:laterFails.stringValue];
+        HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:name]];
+        HJTestMediaAsset *asset = [HJTestMediaAsset new];
+        asset.mediaType = PHAssetMediaTypeImage;
+        NSData *first = [self dataOfLength:64 seed:1], *second = [self dataOfLength:64 seed:2];
+        XCTestExpectation *done = [self expectationWithDescription:name];
+        done.expectedFulfillmentCount = 2;
+        [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+            XCTAssertTrue(success);
+            [done fulfill];
+        }];
+        void (^firstResult)(NSData *, NSString *) = cache.imageResult;
+        [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+            XCTAssertEqual(success, !laterFails.boolValue);
+            [done fulfill];
+        }];
+        cache.imageResult(laterFails.boolValue ? nil : second, nil);
+        cache.imageResult = nil;
+        firstResult(first, nil);
+        [self waitForExpectations:@[done] timeout:5];
+        XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], laterFails.boolValue ? first : second);
+    }
+}
+
+/// A write that cannot reach the disk leaves the image in memory, which may be the only copy.
+- (void)testAFailedWriteKeepsTheImageInMemory {
+    NSString *path = [self pathNamed:@"assets"];
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:path];
+    [cache diskCacheForType:HJResourceTypeImage].errorLogsEnabled = NO; // opens the bucket
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    NSData *large = [self dataOfLength:60000 seed:1]; // a file: tmp/ cannot be written
+    NSString *file = [self pathNamed:@"file.jpg"];
+    XCTAssertTrue([large writeToFile:file atomically:YES]);
+    [self setTempDirectoriesUnder:path writable:NO];
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(200, 200)];
+    XCTestExpectation *failed = [self expectationWithDescription:@"failed"];
+    failed.expectedFulfillmentCount = 4;
+    void (^completion)(HJResourceType, BOOL) = ^(HJResourceType type, BOOL success) { XCTAssertFalse(success); [failed fulfill]; };
+    [cache setImage:image forKey:@"k" completion:completion];
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:completion];
+    cache.imageResult(large, @"public.jpeg");
+    cache.imageResult = nil;
+    [cache setData:large forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:completion];
+    [cache setFileAtPath:file forKey:@"k" type:HJResourceTypeImage extendedData:nil completion:completion];
+    [self waitForExpectations:@[failed] timeout:5];
+    XCTAssertTrue([cache imageForKey:@"k"] == image);
+
+    // once it can be written, the stored data takes the place of the image in memory
+    [self setTempDirectoriesUnder:path writable:YES];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache setData:UIImagePNGRepresentation([self noiseImageWithSize:CGSizeMake(150, 150)]) forKey:@"k" type:HJResourceTypeImage
+          mimeType:nil extendedData:nil completion:^(HJResourceType type, BOOL success) { XCTAssertTrue(success); [stored fulfill]; }];
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertEqual(CGImageGetWidth([cache imageForKey:@"k"].CGImage), (size_t)150);
+}
+
+/// Writes that were called before a setImage: but run after it do not take its image out of memory.
+- (void)testEarlierWritesStillQueuedDoNotEvictALaterImage {
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    NSData *png = UIImagePNGRepresentation([self imageWithSize:CGSizeMake(30, 30) opaque:YES]);
+    for (NSNumber *useAsset in @[@YES, @NO]) {
+        dispatch_semaphore_t hold = dispatch_semaphore_create(0);
+        XCTestExpectation *earlier = [self expectationWithDescription:@"earlier"], *later = [self expectationWithDescription:@"later"];
+        HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
+        dispatch_semaphore_t gate = image.gate;
+        void (^completion)(HJResourceType, BOOL) = ^(HJResourceType type, BOOL success) { XCTAssertTrue(success); [earlier fulfill]; };
+        if (useAsset.boolValue) [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:completion];
+        dispatch_async([cache valueForKey:@"queue"], ^{ dispatch_semaphore_wait(hold, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)); });
+        if (useAsset.boolValue) cache.imageResult(png, @"public.png");
+        else [cache setData:png forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:completion];
+        cache.imageResult = nil;
+        [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL success) { XCTAssertTrue(success); [later fulfill]; }];
+        dispatch_semaphore_signal(hold);
+        [self waitForExpectations:@[earlier] timeout:5];
+        XCTAssertTrue([cache imageForKey:@"k"] == image, @"asset %@", useAsset);
+        dispatch_semaphore_signal(gate);
+        [self waitForExpectations:@[later] timeout:5];
+        XCTAssertTrue([cache imageForKey:@"k"] == image);
+    }
+    XCTAssertEqual([[cache valueForKey:@"imagesInMemory"] count], 0u, @"nothing is kept once the writes have ended");
+}
+
+/// Removals called before a setImage: on another thread, but run after it, do not take its image out of memory. One
+/// called after it does.
+- (void)testEarlierRemovalsStillQueuedDoNotEvictALaterImage {
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    [cache diskCacheForType:HJResourceTypeImage];
+    UIImage *before = [self imageWithSize:CGSizeMake(5, 5) opaque:YES];
+    for (int mode = 0; mode < 3; mode++) {
+        XCTestExpectation *first = [self expectationWithDescription:@"first"];
+        first.expectedFulfillmentCount = 2;
+        for (NSString *key in @[@"k", @"old"]) [cache setImage:before forKey:key completion:^(HJResourceType type, BOOL ok) { [first fulfill]; }];
+        [self waitForExpectations:@[first] timeout:5];
+
+        dispatch_queue_t queue = [cache valueForKey:@"queue"];
+        dispatch_semaphore_t hold = dispatch_semaphore_create(0), started = dispatch_semaphore_create(0);
+        dispatch_async(queue, ^{
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(hold, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        });
+        dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+        XCTestExpectation *removed = [self expectationWithDescription:@"removed"], *stored = [self expectationWithDescription:@"stored"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (mode == 0) { [cache removeResourceForKey:@"k" type:nil]; [cache removeResourceForKey:@"old" type:nil]; }
+            else if (mode == 1) [cache removeAllResourcesOfType:nil];
+            else { [cache moveKey:@"k" fromType:HJResourceTypeImage toType:HJResourceTypeOther]; [cache removeResourceForKey:@"old" type:nil]; }
+            [removed fulfill];
+        });
+        usleep(100000); // the removal waits in the queue
+        HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
+        dispatch_semaphore_t gate = image.gate;
+        [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL ok) { XCTAssertTrue(ok); [stored fulfill]; }];
+        dispatch_semaphore_signal(hold);
+        [self waitForExpectations:@[removed] timeout:5];
+        XCTAssertTrue([cache imageForKey:@"k"] == image, @"mode %d", mode);
+        XCTAssertNil([cache imageForKey:@"old"], @"mode %d", mode);
+        dispatch_semaphore_signal(gate);
+        [self waitForExpectations:@[stored] timeout:5];
+        XCTAssertTrue([cache imageForKey:@"k"] == image);
+        if (mode == 1) [cache removeAllResourcesOfType:nil];
+        else [cache removeResourceForKey:@"k" type:nil];
+        XCTAssertNil([cache imageForKey:@"k"], @"called after it");
+    }
+}
+
+/// A bucket that is a symlink to the one of another type: one of the two is not used, whichever is asked first, and
+/// neither a move nor a clear of it touches what the other holds.
+- (void)testTwoTypesDoNotShareADirectory {
+    for (int otherFirst = 0; otherFirst < 2; otherFirst++) {
+        NSString *name = [NSString stringWithFormat:@"r%d", otherFirst], *path = [self pathNamed:name];
+        XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtPath:[path stringByAppendingPathComponent:@"Others"] withIntermediateDirectories:YES attributes:nil error:nil]);
+        XCTAssertEqual(symlink("Others", [path stringByAppendingPathComponent:@"Audios"].fileSystemRepresentation), 0);
+        HJResourceCache *cache = [self cacheNamed:name];
+        if (otherFirst) XCTAssertNil([cache diskCacheForType:HJResourceTypeOther]);
+        XCTAssertNotNil([cache diskCacheForType:HJResourceTypeAudio], @"registered first");
+        XCTAssertNil([cache diskCacheForType:HJResourceTypeOther]);
+        NSData *data = [self dataOfLength:50000 seed:1];
+        for (HJResourceType type in @[HJResourceTypeAudio, HJResourceTypeOther]) {
+            XCTestExpectation *stored = [self expectationWithDescription:type];
+            [cache setData:data forKey:@"k" type:type mimeType:nil extendedData:nil completion:^(HJResourceType t, BOOL ok) {
+                XCTAssertEqual(ok, [type isEqualToString:HJResourceTypeAudio]);
+                [stored fulfill];
+            }];
+            [self waitForExpectations:@[stored] timeout:5];
+        }
+        XCTAssertFalse([cache moveKey:@"k" fromType:HJResourceTypeAudio toType:HJResourceTypeOther]);
+        [cache removeResourceForKey:@"k" type:HJResourceTypeOther];
+        [cache removeAllResourcesOfType:HJResourceTypeOther];
+        XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeAudio], data);
+        XCTAssertEqualObjects([cache typesForKey:@"k"], @[HJResourceTypeAudio]);
+        XCTAssertTrue([cache moveKey:@"k" fromType:HJResourceTypeAudio toType:HJResourceTypeVideo], @"buckets of their own still work");
+    }
+}
+
+/// A symlink is changed after its bucket was opened: a bucket that leads to the directory it had is not used (it
+/// would share that bucket's storage: clearing one would clear the other).
+- (void)testABucketDoesNotShareTheStorageOfAnOpenOne {
+    NSString *path = [self pathNamed:@"r"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *dir in @[@"A", @"B"]) XCTAssertTrue([fm createDirectoryAtPath:[path stringByAppendingPathComponent:dir] withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *audios = [path stringByAppendingPathComponent:@"Audios"];
+    XCTAssertEqual(symlink("A", audios.fileSystemRepresentation), 0);
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    HJDiskCache *audio = [cache diskCacheForType:HJResourceTypeAudio];
+    XCTAssertNotNil(audio);
+    XCTAssertEqual(unlink(audios.fileSystemRepresentation), 0);
+    XCTAssertEqual(symlink("B", audios.fileSystemRepresentation), 0);
+    XCTAssertEqual(symlink("A", [path stringByAppendingPathComponent:@"Others"].fileSystemRepresentation), 0);
+    HJDiskCache *other = [cache diskCacheForType:HJResourceTypeOther];
+    XCTAssertTrue(other == nil || other != audio);
+    XCTAssertNil(other);
+    NSData *data = [self dataOfLength:500 seed:1];
+    XCTestExpectation *stored = [self expectationWithDescription:@"set"];
+    [cache setData:data forKey:@"k" type:HJResourceTypeAudio mimeType:nil extendedData:nil completion:^(HJResourceType t, BOOL ok) {
+        XCTAssertTrue(ok);
+        [stored fulfill];
+    }];
+    [self waitForExpectations:@[stored] timeout:5];
+    [cache removeAllResourcesOfType:HJResourceTypeOther];
+    XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeAudio], data);
+}
+
+/// The symlink appears after the other bucket was opened: the bucket is not used, the move is refused, nothing is lost.
+- (void)testAMoveWithinOneStorageIsRefused {
+    NSString *path = [self pathNamed:@"r"];
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    XCTAssertNotNil([cache diskCacheForType:HJResourceTypeOther]);
+    XCTAssertEqual(symlink("Others", [path stringByAppendingPathComponent:@"Audios"].fileSystemRepresentation), 0);
+    XCTAssertNil([cache diskCacheForType:HJResourceTypeAudio], @"it would share the storage of Others");
+    NSData *data = [self dataOfLength:50000 seed:1];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache setData:data forKey:@"k" type:HJResourceTypeOther mimeType:nil extendedData:nil completion:^(HJResourceType t, BOOL ok) { [stored fulfill]; }];
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertFalse([cache moveKey:@"k" fromType:HJResourceTypeOther toType:HJResourceTypeAudio]);
+    XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeOther], data);
+}
+
+/// The copy succeeds, the removal of the source does not: NO, both are kept, and a second call finishes the move.
+- (void)testAMoveThatCannotRemoveTheSourceIsReported {
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    UIImage *image = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL ok) { [stored fulfill]; }];
+    [self waitForExpectations:@[stored] timeout:5];
+    HJDiskCache *images = [cache diskCacheForType:HJResourceTypeImage];
+    images.errorLogsEnabled = NO;
+    void (^sql)(const char *) = ^(const char *statement) {
+        sqlite3 *db = NULL;
+        XCTAssertEqual(sqlite3_open([images.path stringByAppendingPathComponent:@"manifest.sqlite"].UTF8String, &db), SQLITE_OK);
+        XCTAssertEqual(sqlite3_exec(db, statement, NULL, NULL, NULL), SQLITE_OK);
+        sqlite3_close(db);
+    };
+    sql("create trigger no_delete before delete on manifest begin select raise(abort, 'test'); end;");
+    XCTAssertFalse([cache moveKey:@"k" fromType:HJResourceTypeImage toType:HJResourceTypeOther]);
+    XCTAssertEqualObjects([NSSet setWithArray:[cache typesForKey:@"k"]], ([NSSet setWithObjects:HJResourceTypeImage, HJResourceTypeOther, nil]));
+    XCTAssertTrue([cache imageForKey:@"k"] == image, @"the source is untouched, in memory too");
+    sql("drop trigger no_delete;");
+    XCTAssertTrue([cache moveKey:@"k" fromType:HJResourceTypeImage toType:HJResourceTypeOther]);
+    XCTAssertEqualObjects([cache typesForKey:@"k"], @[HJResourceTypeOther]);
+    XCTAssertNil([cache imageForKey:@"k"]);
+}
+
+- (void)testCurrentDeferredAssetStoresItsData {
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    NSData *data = [self dataOfLength:64 seed:1];
+    XCTestExpectation *finished = [self expectationWithDescription:@"asset stored"];
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+        XCTAssertTrue(success);
+        XCTAssertEqualObjects(type, HJResourceTypeImage);
+        [finished fulfill];
+    }];
+    cache.imageResult(data, nil);
+    cache.imageResult = nil;
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], data);
+}
+
+- (void)testDeferredVideoAssetDoesNotReturnAfterClear {
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeVideo;
+    NSString *export = [self pathNamed:@"export.mov"];
+    XCTAssertTrue([[self dataOfLength:64 seed:1] writeToFile:export atomically:YES]);
+    XCTestExpectation *finished = [self expectationWithDescription:@"export completed"];
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+        XCTAssertTrue(success);
+        [finished fulfill];
+    }];
+    [cache removeAllResourcesOfType:nil];
+    cache.videoResult(export, @"mov", YES, nil);
+    cache.videoResult = nil;
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    XCTAssertFalse([cache containsResourceForKey:@"k" type:HJResourceTypeVideo]);
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:export]);
+}
 
 #pragma mark - Helpers
 
@@ -375,6 +775,89 @@
     XCTAssertLessThanOrEqual(cache.imageMemoryCache.costLimit, 256UL * 1024 * 1024);
 }
 
+- (void)testRegisteredContentTypesCopyMutableIdentifiers {
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    HJResourceBucketConfiguration *config = [HJResourceBucketConfiguration new];
+    config.directoryName = @"Sounds";
+    config.storageType = HJKVStorageTypeFile;
+    NSMutableString *uti = [@"public.audio" mutableCopy];
+    config.contentTypes = @[uti];
+    XCTAssertTrue([cache registerType:@"sound" configuration:config]);
+    NSData *value = [@"sample" dataUsingEncoding:NSUTF8StringEncoding];
+    XCTAssertEqualObjects([cache resourceTypeForData:value mimeType:@"audio/mpeg"], @"sound");
+    [uti setString:@"public.image"];
+    XCTAssertEqualObjects([cache configurationForType:@"sound"].contentTypes, (@[@"public.audio"]));
+    XCTAssertEqualObjects([cache resourceTypeForData:value mimeType:@"audio/mpeg"], @"sound");
+}
+
+- (void)testMutableRegisteredTypeSurvivesUntilFullClear {
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    HJResourceBucketConfiguration *config = [HJResourceBucketConfiguration new];
+    config.directoryName = @"Documents";
+    config.storageType = HJKVStorageTypeFile;
+    NSMutableString *type = [@"pdf" mutableCopy];
+    XCTAssertTrue([cache registerType:type configuration:config]);
+    NSData *data = [self dataOfLength:64 seed:1];
+    XCTAssertEqualObjects([self store:data key:@"k" type:@"pdf" mime:nil extended:nil in:cache], @"pdf");
+    [type setString:HJResourceTypeOther];
+    XCTAssertTrue([[cache typesForKey:@"k"] containsObject:@"pdf"]);
+    [cache removeAllResourcesOfType:nil];
+    XCTAssertFalse([cache containsResourceForKey:@"k" type:@"pdf"]);
+}
+
+/// The string given for a bucket that is not used (its directory is another bucket's) changes to another type's name.
+- (void)testMutableRefusedTypeDoesNotRefuseAnotherType {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    for (int i = 0; i < 40; i++) @autoreleasepool { // where a changed string lands in a set depends on its first hash
+        NSString *path = [self pathNamed:[NSString stringWithFormat:@"r%d", i]];
+        NSString *others = [path stringByAppendingPathComponent:@"Others"];
+        XCTAssertTrue([manager createDirectoryAtPath:others withIntermediateDirectories:YES attributes:nil error:nil]);
+        XCTAssertTrue([manager createSymbolicLinkAtPath:[path stringByAppendingPathComponent:@"Link"] withDestinationPath:others error:nil]);
+        HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:path];
+        HJResourceBucketConfiguration *config = [HJResourceBucketConfiguration new];
+        config.directoryName = @"Link";
+        config.storageType = HJKVStorageTypeFile;
+        NSMutableString *type = [NSMutableString stringWithFormat:@"type%d", i];
+        XCTAssertTrue([cache registerType:type configuration:config]);
+        XCTAssertNil([cache diskCacheForType:type]);
+        [type setString:HJResourceTypeAudio];
+        XCTAssertNotNil([cache diskCacheForType:HJResourceTypeAudio], @"%d", i);
+    }
+}
+
+- (void)testDataAndFileWritesSnapshotExplicitType {
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    NSData *original = [self dataOfLength:64 seed:1];
+    NSData *incoming = [self dataOfLength:64 seed:2];
+    NSString *path = [self pathNamed:@"input.bin"];
+    XCTAssertTrue([incoming writeToFile:path atomically:YES]);
+    for (NSString *key in @[@"data", @"file"]) {
+        XCTAssertEqualObjects([self store:original key:key type:HJResourceTypeOther mime:nil extended:nil in:cache],
+                              HJResourceTypeOther);
+    }
+    dispatch_semaphore_t go = dispatch_semaphore_create(0);
+    dispatch_async([cache valueForKey:@"queue"], ^{
+        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    });
+    XCTestExpectation *done = [self expectationWithDescription:@"both audio writes"];
+    done.expectedFulfillmentCount = 2;
+    void (^completion)(HJResourceType, BOOL) = ^(HJResourceType stored, BOOL ok) {
+        XCTAssertTrue(ok);
+        XCTAssertEqualObjects(stored, HJResourceTypeAudio);
+        [done fulfill];
+    };
+    NSMutableString *type = [HJResourceTypeAudio mutableCopy];
+    [cache setData:incoming forKey:@"data" type:type mimeType:nil extendedData:nil completion:completion];
+    [cache setFileAtPath:path forKey:@"file" type:type extendedData:nil completion:completion];
+    [type setString:HJResourceTypeOther];
+    dispatch_semaphore_signal(go);
+    [self waitForExpectations:@[done] timeout:5];
+    for (NSString *key in @[@"data", @"file"]) {
+        XCTAssertEqualObjects([cache dataForKey:key type:HJResourceTypeOther], original);
+        XCTAssertEqualObjects([cache dataForKey:key type:HJResourceTypeAudio], incoming);
+    }
+}
+
 - (void)testRegisteringACustomType {
     HJResourceCache *cache = [self cacheNamed:@"r"];
     HJResourceBucketConfiguration *pdf = [HJResourceBucketConfiguration new];
@@ -465,7 +948,7 @@
     HJResourceBucketConfiguration *small = [second configurationForType:HJResourceTypeImage];
     small.costLimit = 1024;
     XCTAssertTrue([second registerType:HJResourceTypeImage configuration:small]);
-    
+
     XCTAssertEqual([second diskCacheForType:HJResourceTypeImage], disk, @"one instance per directory");
     XCTAssertEqual(disk.costLimit, 300UL * 1024 * 1024, @"the second instance must not change the first one's limits");
 }
@@ -652,7 +1135,7 @@
     dispatch_semaphore_t release = image.gate;
     [cache setImage:image forKey:@"k"];
     XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
-    
+
     BOOL returned = [self returnsWithin:2 block:^{ [cache removeResourceForKey:@"other" type:nil]; }];
     dispatch_semaphore_signal(release);
     XCTAssertTrue(returned, @"a removal waits for the disk, not for an image being encoded");
@@ -771,6 +1254,246 @@
     [self waitForExpectations:@[failed] timeout:5];
     [self setTempDirectoriesUnder:path writable:YES];
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], first, @"the old image is kept on disk");
+}
+
+
+#pragma mark - Deallocs that write the cache, mutable arguments
+
+/// Puts an image in `memory` that nothing else holds. `block` runs in its dealloc.
+- (void)putImageIn:(HJMemoryCache *)memory key:(NSString *)key onDealloc:(dispatch_block_t)block {
+    static char probeKey;
+    @autoreleasepool {
+        UIImage *image = [self imageWithSize:CGSizeMake(8, 8) opaque:YES];
+        HJCacheDeallocProbe *probe = [HJCacheDeallocProbe new];
+        probe.onDealloc = block;
+        objc_setAssociatedObject(image, &probeKey, probe, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [memory setObject:image forKey:key];
+    }
+}
+
+- (void)assertDeallocWriteSurvives:(void (^)(HJResourceCache *cache))change {
+    HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:[self pathNamed:NSUUID.UUID.UUIDString]];
+    cache.imageMemoryCache.releaseAsynchronously = NO;
+    UIImage *later = [self imageWithSize:CGSizeMake(16, 12) opaque:YES];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored by the dealloc"];
+    __weak HJResourceCache *weakCache = cache;
+    [self putImageIn:cache.imageMemoryCache key:@"k" onDealloc:^{
+        [weakCache setImage:later forKey:@"new" completion:^(HJResourceType type, BOOL ok) {
+            XCTAssertTrue(ok);
+            [stored fulfill];
+        }];
+    }];
+    @autoreleasepool { change(cache); } // the image may be autoreleased on its way out of memory
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertEqual([cache.imageMemoryCache objectForKey:@"new"], later);
+    XCTAssertNotNil([cache dataForKey:@"new" type:HJResourceTypeImage]);
+}
+
+- (void)testReplacingAnImageWhoseDeallocSetsAnImage {
+    UIImage *other = [self imageWithSize:CGSizeMake(8, 8) opaque:YES];
+    [self assertDeallocWriteSurvives:^(HJResourceCache *cache) { [cache setImage:other forKey:@"k"]; }];
+}
+
+- (void)testDataReplacingAnImageWhoseDeallocSetsAnImage {
+    NSData *data = UIImagePNGRepresentation([self imageWithSize:CGSizeMake(8, 8) opaque:YES]);
+    [self assertDeallocWriteSurvives:^(HJResourceCache *cache) {
+        [cache setData:data forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:nil];
+    }];
+}
+
+- (void)testRemovingAnImageWhoseDeallocSetsAnImage {
+    [self assertDeallocWriteSurvives:^(HJResourceCache *cache) { [cache removeResourceForKey:@"k" type:nil]; }];
+}
+
+- (void)testRemovingAllImagesWhoseDeallocSetsAnImage {
+    [self assertDeallocWriteSurvives:^(HJResourceCache *cache) { [cache removeAllResourcesOfType:nil]; }];
+}
+
+/// Behind a write that holds the queue, so the arguments change before they are used.
+- (void)testArgumentsAreTheOnesAtSubmission {
+    HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"c"]];
+    NSString *file = [self pathNamed:@"file.bin"];
+    [[self dataOfLength:64 seed:3] writeToFile:file atomically:YES];
+    NSData *big = [self dataOfLength:32 * 1024 * 1024 seed:1], *expected = [self dataOfLength:16 seed:2];
+    NSMutableData *extended = [expected mutableCopy];
+    NSMutableString *mimeType = [@"audio/mpeg" mutableCopy];
+    XCTestExpectation *done = [self expectationWithDescription:@"stored"];
+    done.expectedFulfillmentCount = 2;
+    [cache setData:big forKey:@"big" type:HJResourceTypeOther mimeType:nil extendedData:nil completion:nil];
+    [cache setData:[self dataOfLength:64 seed:4] forKey:@"data" type:nil mimeType:mimeType extendedData:extended completion:^(HJResourceType type, BOOL ok) {
+        XCTAssertEqualObjects(type, HJResourceTypeAudio);
+        [done fulfill];
+    }];
+    [cache setFileAtPath:file forKey:@"file" type:HJResourceTypeOther extendedData:extended completion:^(HJResourceType type, BOOL ok) {
+        [done fulfill];
+    }];
+    [extended resetBytesInRange:NSMakeRange(0, extended.length)];
+    [mimeType setString:@"video/mp4"];
+    [self waitForExpectations:@[done] timeout:10];
+    XCTAssertEqualObjects([cache extendedDataForKey:@"data" type:HJResourceTypeAudio], expected);
+    XCTAssertEqualObjects([cache extendedDataForKey:@"file" type:HJResourceTypeOther], expected);
+}
+
+/// Photos may deliver long after the call: the cache lives until then.
+- (void)testAssetsAreStoredWhenTheCacheIsReleasedBeforePhotosDelivers {
+    NSString *export = [self pathNamed:@"export.mov"];
+    XCTAssertTrue([[self dataOfLength:4096 seed:2] writeToFile:export atomically:YES]);
+    NSMutableArray *requests = [NSMutableArray new];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    stored.expectedFulfillmentCount = 2;
+    __weak HJResourceCache *weakCache = nil;
+    @autoreleasepool {
+        HJReleasedAssetCache *cache = [[HJReleasedAssetCache alloc] initWithPath:[self pathNamed:@"r"]];
+        cache.requests = requests;
+        weakCache = cache;
+        for (NSNumber *mediaType in @[@(PHAssetMediaTypeImage), @(PHAssetMediaTypeVideo)]) {
+            HJTestMediaAsset *asset = [HJTestMediaAsset new];
+            asset.mediaType = mediaType.integerValue;
+            [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL success) {
+                XCTAssertTrue(success);
+                [stored fulfill];
+            }];
+        }
+    }
+    // the calls have had their turn: only the requests to Photos are left
+    XCTAssertFalse([self waitUntil:^BOOL{ return weakCache == nil; } timeout:0.3], @"kept for Photos");
+    @autoreleasepool {
+        void (^image)(NSData *, NSString *) = requests[0];
+        void (^video)(NSString *, NSString *, BOOL, NSURL *) = requests[1];
+        image([self dataOfLength:64 seed:1], @"public.jpeg");
+        video(export, @"mov", YES, nil);
+        [requests removeAllObjects];
+    }
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertTrue([self waitUntil:^BOOL{ return weakCache == nil; } timeout:5], @"released once done");
+    HJResourceCache *cache = [self cacheNamed:@"r"];
+    XCTAssertTrue([cache containsResourceForKey:@"k" type:HJResourceTypeImage]);
+    XCTAssertTrue([cache containsResourceForKey:@"k" type:HJResourceTypeVideo]);
+}
+
+- (void)testResourceFileWithEmbeddedNULInKey {
+    HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"r"]];
+    NSData *data = [self dataOfLength:64 * 1024 seed:6];
+    XCTestExpectation *done = [self expectationWithDescription:@"stored"];
+    [cache setData:data forKey:@"a\0b" type:HJResourceTypeVideo mimeType:nil extendedData:nil completion:^(HJResourceType type, BOOL ok) {
+        XCTAssertTrue(ok);
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[done] timeout:5];
+    XCTAssertEqualObjects([cache dataForKey:@"a\0b" type:HJResourceTypeVideo], data);
+}
+
+/// `diskCacheForType:` writes the source of a move after it was copied, before it is removed: that value stays.
+- (void)testAMoveKeepsWhatWasWrittenToTheSourceMeanwhile {
+    NSData *extendedData = [self dataOfLength:4 seed:9];
+    for (NSNumber *size in @[@64, @(64 * 1024)]) { // inline, file
+        NSData *first = [self dataOfLength:size.unsignedIntegerValue seed:1];
+        NSData *second = [self dataOfLength:size.unsignedIntegerValue seed:2];
+        // another value; the same value with other extended data; the very same entry written again
+        NSArray *writes = @[@[second, extendedData], @[first, [self dataOfLength:4 seed:8]], @[first, extendedData]];
+        for (NSUInteger i = 0; i < writes.count; i++) {
+            HJInterruptedMoveCache *cache = [[HJInterruptedMoveCache alloc] initWithPath:[self pathNamed:[NSString stringWithFormat:@"r%@-%lu", size, i]]];
+            XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+            [cache setData:first forKey:@"k" type:HJResourceTypeOther mimeType:nil extendedData:extendedData completion:^(HJResourceType type, BOOL ok) {
+                XCTAssertTrue(ok);
+                [stored fulfill];
+            }];
+            [self waitForExpectations:@[stored] timeout:5];
+            HJDiskCache *source = [cache diskCacheForType:HJResourceTypeOther];
+            cache.afterStore = ^{
+                XCTAssertTrue([source _setValue:writes[i][0] filename:@"k" extendedData:writes[i][1] forKey:@"k"]);
+            };
+            XCTAssertFalse([cache moveKey:@"k" fromType:HJResourceTypeOther toType:HJResourceTypeAudio], @"not complete");
+            XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeOther], writes[i][0]);
+            XCTAssertEqualObjects([cache extendedDataForKey:@"k" type:HJResourceTypeOther], writes[i][1]);
+            XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeAudio], first);
+
+            XCTAssertTrue([cache moveKey:@"k" fromType:HJResourceTypeOther toType:HJResourceTypeAudio], @"the next one finishes it");
+            XCTAssertFalse([cache containsResourceForKey:@"k" type:HJResourceTypeOther]);
+            XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeAudio], writes[i][0]);
+            XCTAssertEqualObjects([cache extendedDataForKey:@"k" type:HJResourceTypeAudio], writes[i][1]);
+            XCTAssertEqual([self filesAtPath:[source.path stringByAppendingPathComponent:@"tmp"]].count, (NSUInteger)0);
+        }
+    }
+}
+
+/// Registration closes when a request is made: it would otherwise be stored by a configuration registered after it.
+- (void)testRegistrationClosesWhenARequestIsMade {
+    HJResourceBucketConfiguration *late = [HJResourceBucketConfiguration new];
+    late.directoryName = @"Late";
+    HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"r"]];
+    NSData *none = nil;
+    [cache setData:none forKey:@"k" type:nil mimeType:nil extendedData:nil completion:nil];
+    XCTAssertTrue([cache registerType:HJResourceTypeOther configuration:late], @"a request without data is none");
+    HJTestMediaAsset *asset = [HJTestMediaAsset new];
+    asset.mediaType = PHAssetMediaTypeImage;
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:^(HJResourceType type, BOOL ok) {
+        XCTAssertTrue(ok);
+        [stored fulfill];
+    }];
+    late.directoryName = @"Later";
+    XCTAssertFalse([cache registerType:HJResourceTypeImage configuration:late]);
+    cache.imageResult([self dataOfLength:64 seed:1], @"public.jpeg");
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertEqualObjects([cache diskCacheForType:HJResourceTypeImage].path.lastPathComponent, @"Images");
+
+    HJResourceCache *reading = [self cacheNamed:@"r2"];
+    XCTestExpectation *read = [self expectationWithDescription:@"read"];
+    [reading imageForKey:@"k" completion:^(UIImage *image) { [read fulfill]; }];
+    XCTAssertFalse([reading registerType:HJResourceTypeImage configuration:late]);
+    [self waitForExpectations:@[read] timeout:5];
+}
+
+#pragma mark - Several processes
+
+- (void)testImagesAndDataFollowTheOtherProcess {
+    NSString *path = [self pathNamed:@"m"], *images = [path stringByAppendingPathComponent:@"Images"];
+    HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:path multiProcess:YES];
+    XCTAssertTrue(cache.multiProcess);
+    UIImage *small = [self imageWithSize:CGSizeMake(10, 10) opaque:YES], *large = [self imageWithSize:CGSizeMake(30, 30) opaque:YES];
+    NSData *data = UIImagePNGRepresentation(large);
+    CGFloat pixels = CGImageGetWidth([UIImage imageWithData:data].CGImage);
+    XCTAssertNil([cache imageForKey:@"k"], @"before the bucket exists");
+    // the other process creates it
+    HJKVStorage *other = [[HJKVStorage alloc] initWithPath:images type:HJKVStorageTypeMixed multiProcess:YES];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache setImage:small forKey:@"k" completion:^(HJResourceType type, BOOL ok) {
+        XCTAssertTrue(ok);
+        [stored fulfill];
+    }];
+    XCTAssertEqual([cache imageForKey:@"k"], small);
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertNotNil([cache imageForKey:@"k"]);
+    XCTAssertTrue([cache diskCacheForType:HJResourceTypeImage].multiProcess);
+    XCTAssertTrue([cache diskCacheForType:HJResourceTypeOther].multiProcess);
+    XCTAssertTrue([other saveItemWithKey:@"k" value:data]);
+    XCTAssertEqual(CGImageGetWidth([cache imageForKey:@"k"].CGImage), (size_t)pixels);
+    XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], data);
+    XCTAssertTrue([cache.imageMemoryCache containsObjectForKey:@"k"]);
+    XCTAssertTrue([other removeItemForKey:@"k"]);
+    XCTAssertNil([cache imageForKey:@"k"]);
+}
+
+- (void)testTypesOfMIMETypesAndExtensions {
+    HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"mime"]];
+    HJResourceBucketConfiguration *documents = [HJResourceBucketConfiguration new];
+    documents.directoryName = @"Documents";
+    documents.storageType = HJKVStorageTypeMixed;
+    documents.contentTypes = @[@"com.example.not-declared", @"COM.adobe.PDF"];
+    XCTAssertTrue([cache registerType:@"document" configuration:documents]);
+    NSData *unknown = [@"no signature here" dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary<NSString *, HJResourceType> *expected = @{
+        @"image/png": HJResourceTypeImage, @"IMAGE/JPEG": HJResourceTypeImage, @" image/webp ; charset=binary": HJResourceTypeImage,
+        @"video/mp4": HJResourceTypeVideo, @"video/quicktime": HJResourceTypeVideo, @"audio/mpeg": HJResourceTypeAudio,
+        @"audio/wav": HJResourceTypeAudio, @"application/pdf": @"document", @"text/plain": HJResourceTypeOther,
+        @"application/x-not-a-type": HJResourceTypeOther, @"": HJResourceTypeOther, @" ; ": HJResourceTypeOther,
+    };
+    for (NSString *mime in expected) XCTAssertEqualObjects([cache resourceTypeForData:unknown mimeType:mime], expected[mime], @"%@", mime);
+    XCTAssertEqualObjects([HJResourceCache resourceTypeForFileAtPath:@"/none/a.HEIC"], HJResourceTypeImage);
+    XCTAssertEqualObjects([HJResourceCache resourceTypeForFileAtPath:@"/none/a.mov"], HJResourceTypeVideo);
+    XCTAssertEqualObjects([HJResourceCache resourceTypeForFileAtPath:@"/none/a.m4a"], HJResourceTypeAudio);
+    XCTAssertNil([HJResourceCache resourceTypeForFileAtPath:@"/none/a.unknownext"]);
 }
 
 @end

@@ -11,7 +11,7 @@ import SwiftUI
 struct HJCacheDemoApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView().task { AppGroupLauncher.runTest() }
         }
     }
 }

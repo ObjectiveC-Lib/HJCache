@@ -12,12 +12,14 @@
 
 #if __has_include(<HJCache/HJCache.h>)
 #import <HJCache/HJDiskCache.h>
+#import <HJCache/HJCacheObservation.h>
 #import <HJCache/HJKVStorage.h>
 #import <HJCache/HJMemoryCache.h>
 #import <HJCache/HJCommonCache.h>
 #import <HJCache/HJCacheDefine.h>
 #elif __has_include("HJCache.h")
 #import "HJDiskCache.h"
+#import "HJCacheObservation.h"
 #import "HJKVStorage.h"
 #import "HJMemoryCache.h"
 #import "HJCommonCache.h"

@@ -63,14 +63,10 @@ static BOOL HJImageHasAlpha(CGImageRef image) {
 static CGColorSpaceRef HJImageCreateDecodingColorSpace(CGImageRef image) {
     CGColorSpaceRef space = CGImageGetColorSpace(image);
     if (space && CGColorSpaceGetModel(space) == kCGColorSpaceModelRGB) {
-        if (@available(iOS 12.0, tvOS 12.0, *)) {
-            if (!CGColorSpaceUsesExtendedRange(space)) return CGColorSpaceRetain(space);
-            if (CGColorSpaceIsWideGamutRGB(space)) {
-                CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
-                if (p3) return p3;
-            }
-        } else {
-            return CGColorSpaceRetain(space);
+        if (!CGColorSpaceUsesExtendedRange(space)) return CGColorSpaceRetain(space);
+        if (CGColorSpaceIsWideGamutRGB(space)) {
+            CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+            if (p3) return p3;
         }
     }
     return CGColorSpaceCreateDeviceRGB();
@@ -101,7 +97,7 @@ static CGImageRef HJImageCreateDecodedCopy(CGImageRef image) {
     return decoded;
 }
 
-/// Decodes the first frame of any format ImageIO supports (JPEG, PNG, GIF, APNG, HEIC, WebP on iOS 14+, ...).
+/// Decodes the first frame of any format ImageIO supports (JPEG, PNG, GIF, APNG, HEIC, WebP, ...).
 /// `maxPixelSize` > 0 downsamples while decoding (the full size bitmap is never created); the EXIF
 /// orientation is then applied to the pixels, so the result is `UIImageOrientationUp`.
 static UIImage *HJImageDecodeFirstFrame(NSData *data, CGFloat scale, CGFloat maxPixelSize) {
@@ -200,15 +196,16 @@ static NSData *HJImageDataRepresentation(UIImage *image, BOOL detectOpaque) {
 }
 
 /// Use the key as file name only when it is safe; otherwise fall back to its SHA-256.
-static NSString *HJImageSafeBaseName(NSString *key) {
+NSString *_HJCacheSafeBaseName(NSString *key) {
+    NSUInteger length = [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     BOOL safe = key.length > 0 &&
-                [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 200 &&
+                length <= 200 &&
                 ![key hasPrefix:@"."] &&
-                [key rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location == NSNotFound;
+                [key rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]].location == NSNotFound;
     if (safe) return key;
     const char *str = key.UTF8String ?: "";
     unsigned char r[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(str, (CC_LONG)strlen(str), r);
+    CC_SHA256(str, (CC_LONG)length, r);
     static const char table[] = "0123456789abcdef";
     char hex[CC_SHA256_DIGEST_LENGTH * 2];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
@@ -219,7 +216,7 @@ static NSString *HJImageSafeBaseName(NSString *key) {
 }
 
 static NSString *HJImageFileNameForKey(NSString *key) {
-    return [NSString stringWithFormat:@"%@.jpg", HJImageSafeBaseName(key)];
+    return [NSString stringWithFormat:@"%@.jpg", _HJCacheSafeBaseName(key)];
 }
 
 static NSData *HJImageUnarchiveData(NSData *data) {
@@ -293,24 +290,63 @@ NSData *_HJImageCodecEncode(UIImage *image, BOOL detectOpaque) {
     return HJImageDataRepresentation(image, detectOpaque);
 }
 
+static NSUInteger HJBitmapCost(CGImageRef cgImage) {
+    return cgImage ? CGImageGetBytesPerRow(cgImage) * CGImageGetHeight(cgImage) : 0;
+}
+
+/// Bytes of the bitmaps, of all frames of an animated image. A frame that is there several times (to be shown longer)
+/// counts once.
 NSUInteger _HJImageCodecCost(UIImage *image) {
-    CGImageRef cgImage = image.CGImage;
-    if (!cgImage) return 1;
-    NSUInteger cost = CGImageGetBytesPerRow(cgImage) * CGImageGetHeight(cgImage);
+    NSArray<UIImage *> *frames = image.images;
+    NSUInteger cost = 0;
+    if (frames.count > 1) {
+        NSMutableSet *bitmaps = [NSMutableSet setWithCapacity:frames.count];
+        for (UIImage *frame in frames) {
+            CGImageRef cgImage = frame.CGImage;
+            if (!cgImage) continue;
+            NSValue *bitmap = [NSValue valueWithPointer:cgImage];
+            if ([bitmaps containsObject:bitmap]) continue;
+            [bitmaps addObject:bitmap];
+            cost += HJBitmapCost(cgImage);
+        }
+    }
+    if (cost == 0) cost = HJBitmapCost(image.CGImage);
     return cost ?: 1;
 }
 
 /// Implemented in HJImageCache.m: keeps a disk read from putting an image in memory over a write that overlapped it.
 @interface _HJMemoryFillGuard : NSObject
+- (instancetype)initWithMemoryCache:(HJMemoryCache *)memoryCache;
+/// HJMemoryCache's _followChanges:. Only then it is told of the writes.
+- (void)followChanges:(nullable id)changes;
 - (uint64_t)snapshotForKey:(NSString *)key valid:(BOOL *)valid;
-- (void)fillObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)snapshot
-     inMemoryCache:(HJMemoryCache *)memoryCache;
+- (void)fillObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)snapshot;
+/// A write that also changes the disk: begun before memory is changed.
 - (void)beginWriteForKey:(NSString *)key;
 - (void)endWriteForKey:(NSString *)key;
 /// A write that is only `change` (a memory change): one critical section instead of a begin and an end.
+/// `change` runs under a lock: what it takes out of memory must be released by the caller, afterwards.
 - (void)writeKey:(NSString *)key change:(void (^NS_NOESCAPE)(void))change;
 - (void)beginWriteAll;
+- (void)beginWriteAllKeepingLocks;
+- (void)unlockAll;
 - (void)endWriteAll;
+@end
+
+@interface HJMemoryCache ()
+/// See HJMemoryCache+Private.h.
+- (void)_setObject:(nullable id)object forKey:(id)key cost:(NSUInteger)cost writeToken:(nullable NSObject *)token
+      releaseAfter:(dispatch_block_t _Nullable __strong * _Nullable)release;
+- (void)_setObject:(nullable id)object forKey:(id)key extendedData:(nullable NSData *)extendedData cost:(NSUInteger)cost
+           version:(nullable const uint32_t *)version writeToken:(nullable NSObject *)token
+      releaseAfter:(dispatch_block_t _Nullable __strong * _Nullable)release;
+- (nullable dispatch_block_t)_detachAllForRelease;
+- (void)_followChanges:(nullable id)changes;
+- (uint32_t)_versionOfKey:(NSString *)key;
+- (void)_beginWriteOfKey:(NSString *)key;
+- (void)_endWriteOfKey:(NSString *)key;
+- (uint64_t)_serialForKey:(id)key;
+- (void)_removeObjectForKey:(id)key serial:(uint64_t)serial;
 @end
 
 #pragma mark - Memory fill guard
@@ -325,7 +361,10 @@ NSUInteger _HJImageCodecCost(UIImage *image) {
  starts, and bumps it again when it ends (for a disk write: once the disk has changed or the write was dropped). The
  read takes a snapshot before the disk read; the fill happens, under the stripe lock, only if no write was in
  progress at the snapshot, the generation has not moved and the key is not in memory. No lock is held while reading,
- decoding or calling back. A fill that is skipped only costs a later disk read.
+ decoding or calling back, nor while an image taken out of memory is released: its dealloc may run user code that
+ writes the cache (HJMemoryCache's releaseAsynchronously off). A fill that is skipped only costs a later disk read.
+ A snapshot is the generation (its low half) and the version of the key, which memory keeps with the image: with several
+ processes, one that another process replaces is not found any more (see "Several processes" in HJMemoryCache.m).
  */
 enum : NSUInteger { kHJFillStripeCount = 64 }; // a power of 2; an integer constant expression: sizes _stripes
 
@@ -337,10 +376,18 @@ typedef struct {
 
 @implementation _HJMemoryFillGuard {
     HJFillStripe _stripes[kHJFillStripeCount];
+    HJMemoryCache *_memoryCache;
+    atomic_bool _followsChanges;
 }
 
-- (instancetype)init {
+- (void)followChanges:(id)changes {
+    [_memoryCache _followChanges:changes];
+    atomic_store(&_followsChanges, true);
+}
+
+- (instancetype)initWithMemoryCache:(HJMemoryCache *)memoryCache {
     self = [super init];
+    _memoryCache = memoryCache;
     for (NSUInteger i = 0; i < kHJFillStripeCount; i++) {
         _stripes[i] = (HJFillStripe){ .lock = OS_UNFAIR_LOCK_INIT, .generation = 0, .writers = 0 };
     }
@@ -353,22 +400,25 @@ typedef struct {
 
 - (uint64_t)snapshotForKey:(NSString *)key valid:(BOOL *)valid {
     HJFillStripe *stripe = [self _stripeForKey:key];
+    uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [_memoryCache _versionOfKey:key] : 0;
     os_unfair_lock_lock(&stripe->lock);
-    uint64_t generation = stripe->generation;
+    uint64_t generation = stripe->generation << 32 | version;
     *valid = stripe->writers == 0;
     os_unfair_lock_unlock(&stripe->lock);
     return generation;
 }
 
-- (void)fillObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)snapshot
-     inMemoryCache:(HJMemoryCache *)memoryCache {
+- (void)fillObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)snapshot {
     HJFillStripe *stripe = [self _stripeForKey:key];
+    dispatch_block_t release = nil;
     os_unfair_lock_lock(&stripe->lock);
     // writers == 0 follows: a write that started since the snapshot moved the generation
-    if (stripe->generation == snapshot && ![memoryCache containsObjectForKey:key]) {
-        [memoryCache setObject:object forKey:key withCost:cost];
+    uint32_t version = (uint32_t)snapshot;
+    if ((stripe->generation << 32 | version) == snapshot && ![_memoryCache containsObjectForKey:key]) {
+        [_memoryCache _setObject:object forKey:key extendedData:nil cost:cost version:&version writeToken:nil releaseAfter:&release];
     }
     os_unfair_lock_unlock(&stripe->lock);
+    if (release) release(); // evicted by the limits
 }
 
 - (void)beginWriteForKey:(NSString *)key {
@@ -376,6 +426,7 @@ typedef struct {
     os_unfair_lock_lock(&stripe->lock);
     stripe->generation++;
     stripe->writers++;
+    if (atomic_load_explicit(&_followsChanges, memory_order_relaxed)) [_memoryCache _beginWriteOfKey:key];
     os_unfair_lock_unlock(&stripe->lock);
 }
 
@@ -384,6 +435,7 @@ typedef struct {
     os_unfair_lock_lock(&stripe->lock);
     stripe->generation++;
     stripe->writers--;
+    if (atomic_load_explicit(&_followsChanges, memory_order_relaxed)) [_memoryCache _endWriteOfKey:key];
     os_unfair_lock_unlock(&stripe->lock);
 }
 
@@ -396,11 +448,21 @@ typedef struct {
 }
 
 - (void)beginWriteAll {
+    [self beginWriteAllKeepingLocks];
+    [self unlockAll];
+}
+
+- (void)beginWriteAllKeepingLocks {
     for (NSUInteger i = 0; i < kHJFillStripeCount; i++) {
         os_unfair_lock_lock(&_stripes[i].lock);
         _stripes[i].generation++;
         _stripes[i].writers++;
-        os_unfair_lock_unlock(&_stripes[i].lock);
+    }
+}
+
+- (void)unlockAll {
+    for (NSUInteger i = kHJFillStripeCount; i > 0; i--) {
+        os_unfair_lock_unlock(&_stripes[i - 1].lock);
     }
 }
 
@@ -524,15 +586,19 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 @end
 @interface _HJDiskWriteOrder : NSObject
 - (_HJDiskWriteTicket *)beginWriteForKey:(NSString *)key;
-- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(nullable void (^)(void))change;
-- (void)removeAllWithChange:(void (^)(void))change;
+- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(nullable BOOL (^)(void))change;
+- (void)removeAllWithPrepare:(nullable void (^)(void))prepare change:(nullable void (^)(void))change;
 @end
 
 @interface HJDiskCache ()
 /// Implemented in HJDiskCache.m (see "Wrappers of one path"): 1 claimed, 0 already this format, -1 refused.
 - (int)_claimFormat:(int)format fileNameBlock:(nullable NSString *(^)(NSString *key))fileNameBlock;
+/// Implemented in HJDiskCache.m: the live wrapper of the directory, `wrapper` if there is none, nil if of another class.
+- (nullable id)_sharedWrapper:(id)wrapper kind:(Class)kind;
 /// Implemented in HJDiskCache.m: the stored value and extended data, without unarchiving.
 - (nullable HJKVStorageItem *)_itemForKey:(NSString *)key;
+/// Implemented in HJDiskCache.m: for HJMemoryCache's _followChanges:.
+- (nullable id)_keyChanges;
 /// Implemented in HJDiskCache.m: stores `value` as is, in a file named `filename` when it is stored as a file.
 - (BOOL)_setValue:(NSData *)value filename:(nullable NSString *)filename extendedData:(nullable NSData *)extendedData forKey:(NSString *)key;
 /// Implemented in HJDiskCache.m: shared by every wrapper of the path.
@@ -567,7 +633,19 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
     return [self initWithPath:@""];
 }
 
+// Both initializers are designated, and none calls the other: a Swift subclass that overrides only the older one has a
+// stub for the other that traps.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-designated-initializers"
 - (instancetype)initWithPath:(NSString *)path {
+    return [self _initWithPath:path multiProcess:NO];
+}
+
+- (instancetype)initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
+    return [self _initWithPath:path multiProcess:multiProcess];
+}
+
+- (instancetype)_initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
     if (path.length == 0) return nil;
     NSString *name = [path lastPathComponent];
     
@@ -580,22 +658,25 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
     memoryCache.costLimit = (NSUInteger)MIN([NSProcessInfo processInfo].physicalMemory / 8, 256ULL * 1024 * 1024);
     memoryCache.ageLimit = 12 * 60 * 60;
     
-    HJDiskCache *diskCache = [[HJDiskCache alloc] initWithPath:path];
+    HJDiskCache *diskCache = [[HJDiskCache alloc] initWithPath:path storageType:HJKVStorageTypeMixed inlineThreshold:20 * 1024 multiProcess:multiProcess];
     if (!diskCache) return nil;
     // raw image data; refused when the path holds HJCommonCache's archived objects (see HJDiskCache.m)
     if ([diskCache _claimFormat:2 fileNameBlock:^NSString *(NSString *key) { return HJImageFileNameForKey(key); }] < 0) return nil;
-    if (!diskCache.name) diskCache.name = name;
-    if (!memoryCache || !diskCache) return nil;
     
     self = [super init];
     HJImageCacheScreenScaleOnMainThread();
     _memoryCache = memoryCache;
     _diskCache = diskCache;
-    _fillGuard = [_HJMemoryFillGuard new];
+    _fillGuard = [[_HJMemoryFillGuard alloc] initWithMemoryCache:memoryCache];
+    if (diskCache.multiProcess) [_fillGuard followChanges:[diskCache _keyChanges]];
     _readCoalescer = [_HJImageReadCoalescer new];
     _path = [path copy];
+    HJImageCache *shared = [diskCache _sharedWrapper:self kind:[HJImageCache class]];
+    if (shared != self) return shared;
+    if (!diskCache.name) diskCache.name = name;
     return self;
 }
+#pragma clang diagnostic pop
 
 #pragma mark - Image Access Methods
 
@@ -609,52 +690,64 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 
 - (void)setImage:(UIImage *)image imageData:(NSData *)imageData forKey:(NSString *)key withType:(HJCachesType)type
       completion:(nullable void(^)(BOOL stored))completion {
+    key = [key copy];
     if (!key || image == nil) { HJImageCacheCallBack(completion, NO); return; }
+    imageData = [imageData copy]; // used later, on the codec queue
     
-    __weak typeof(self) _self = self;
     _HJMemoryFillGuard *guard = _fillGuard;
+    // The turn on disk is taken now, the disk is changed once encoded (concurrently with other writes): a later write
+    // or removal of the key wins even if this one is still encoding (see "Write order" in HJDiskCache.m).
+    HJDiskCache *diskCache = self.diskCache;
+    _HJDiskWriteOrder *order = (type & HJCachesTypeDisk) ? [diskCache _writeOrder] : nil;
+    __block _HJDiskWriteTicket *ticket = nil;
+    __block dispatch_block_t release = nil; // the image replaced in memory
+    HJMemoryCache *memoryCache = self.memoryCache;
+    __block uint64_t replaced = 0; // for the disk alone: identifies the image in memory now, outdated once this one is stored
+    if (type & HJCachesTypeDisk) [guard beginWriteForKey:key]; // until the disk has changed: a get meanwhile does not fill memory
     if (type & HJCachesTypeMemory) { // add to memory cache (synchronously: it is cheap, and an immediate get must hit)
         NSUInteger cost = [self imageCost:image];
-        HJMemoryCache *memoryCache = self.memoryCache;
-        [guard writeKey:key change:^{ [memoryCache setObject:image forKey:key withCost:cost]; }];
+        [guard writeKey:key change:^{
+            ticket = [order beginWriteForKey:key]; // with the memory change: both follow the same order
+            [memoryCache _setObject:image forKey:key cost:cost writeToken:nil releaseAfter:&release];
+        }];
+    } else {
+        [guard writeKey:key change:^{
+            ticket = [order beginWriteForKey:key];
+            replaced = [memoryCache _serialForKey:key];
+        }];
     }
-    if (!(type & HJCachesTypeDisk)) { HJImageCacheCallBack(completion, YES); return; }
+    if (!(type & HJCachesTypeDisk)) {
+        if (release) release();
+        HJImageCacheCallBack(completion, YES);
+        return;
+    }
     
     if (type & HJCachesTypeDisk) { // add to disk cache
-        // The turn is taken now, the disk is changed once encoded (concurrently with other writes): a later write
-        // or removal of the key wins even if this one is still encoding (see "Write order" in HJDiskCache.m).
-        HJDiskCache *diskCache = self.diskCache;
-        _HJDiskWriteOrder *order = [diskCache _writeOrder];
-        _HJDiskWriteTicket *ticket = [order beginWriteForKey:key];
-        [guard beginWriteForKey:key]; // until the disk has changed: a get meanwhile does not fill memory
         BOOL detectOpaque = self.detectsOpaqueImages;
         _HJImageCodecAsync(^{
-            __strong typeof(_self) self = _self;
-            if (!self) {
-                [order endWrite:ticket change:nil];
-                [guard endWriteForKey:key];
-                HJImageCacheCallBack(completion, NO);
-                return;
-            }
+            (void)self; // the cache stays alive until the image is on disk: it may be opened again meanwhile
             // see "Original image data"
             NSData *data = nil, *extendedData = nil;
             if (HJImageDataMatchesImage(imageData, image)) {
-                data = [imageData copy];
+                data = imageData;
                 extendedData = HJImageOriginalMarker();
             } else {
                 data = HJImageDataRepresentation(image, detectOpaque);
                 if (data && imageData.length) extendedData = HJImageArchiveData(imageData);
             }
             // YES unless the change ran and failed: one skipped because a later write replaced it is not a failure
-            __block BOOL ok = data != nil;
-            [order endWrite:ticket change:^{
+            __block BOOL ok = data != nil, stored = NO;
+            // Not encodable: nothing changes. The image stored under the key, or an earlier write still encoding, is kept.
+            [order endWrite:ticket change:!data ? nil : ^BOOL{
                 // the bytes as is, named after the key; not through the shared instance's blocks
-                if (data) ok = [diskCache _setValue:data filename:HJImageFileNameForKey(key) extendedData:extendedData forKey:key];
-                else [diskCache removeObjectForKey:key]; // not encodable: removes the entry, as before
+                ok = [diskCache _setValue:data filename:HJImageFileNameForKey(key) extendedData:extendedData forKey:key];
+                return stored = ok;
             }];
+            if (stored) [memoryCache _removeObjectForKey:key serial:replaced]; // one put there since is newer, and stays
             [guard endWriteForKey:key];
             HJImageCacheCallBack(completion, ok);
         });
+        if (release) release(); // last: its dealloc may write the key again, which then is the later write
     }
 }
 
@@ -676,11 +769,21 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 }
 
 - (void)removeAllImages {
-    [_fillGuard beginWriteAll];
-    [_memoryCache removeAllObjects];
+    HJMemoryCache *memoryCache = _memoryCache;
     HJDiskCache *diskCache = _diskCache;
-    [[diskCache _writeOrder] removeAllWithChange:^{ [diskCache removeAllObjects]; }];
-    [_fillGuard endWriteAll];
+    _HJDiskWriteOrder *order = [diskCache _writeOrder];
+    _HJMemoryFillGuard *guard = _fillGuard;
+    __block dispatch_block_t release = nil;
+    // Exclude writeKey:change: across both the epoch change and memory detach.
+    // The stripes are locked after the wait for disk writes in flight, and unlocked before the wipe: a set on the main
+    // thread waits for neither. New tickets can be issued during disk I/O, but their writes wait for the wipe.
+    [order removeAllWithPrepare:^{ [guard beginWriteAllKeepingLocks]; } change:^{
+        release = [memoryCache _detachAllForRelease];
+        [guard unlockAll];
+        [diskCache removeAllObjects];
+    }];
+    [guard endWriteAll];
+    if (release) release(); // last: a dealloc may write the cache, which then is after this
 }
 
 - (void)removeImageForKey:(NSString *)key {
@@ -690,14 +793,19 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 - (void)removeImageForKey:(NSString *)key withType:(HJCachesType)type {
     if (!key) return;
     [_fillGuard beginWriteForKey:key];
-    if (type & HJCachesTypeMemory) [_memoryCache removeObjectForKey:key];
-    if (type & HJCachesTypeDisk) {
-        // in turn: a write asked for earlier and still encoding does not land after this removal
-        HJDiskCache *diskCache = _diskCache;
-        _HJDiskWriteOrder *order = [diskCache _writeOrder];
-        [order endWrite:[order beginWriteForKey:key] change:^{ [diskCache removeObjectForKey:key]; }];
-    }
+    HJMemoryCache *memoryCache = _memoryCache;
+    HJDiskCache *diskCache = _diskCache;
+    // in turn: a write asked for earlier and still encoding does not land after this removal
+    _HJDiskWriteOrder *order = (type & HJCachesTypeDisk) ? [diskCache _writeOrder] : nil;
+    __block _HJDiskWriteTicket *ticket = nil;
+    __block dispatch_block_t release = nil;
+    [_fillGuard writeKey:key change:^{
+        ticket = [order beginWriteForKey:key];
+        if (type & HJCachesTypeMemory) [memoryCache _setObject:nil forKey:key cost:0 writeToken:nil releaseAfter:&release];
+    }];
+    [order endWrite:ticket change:^BOOL{ [diskCache removeObjectForKey:key]; return YES; }];
     [_fillGuard endWriteForKey:key];
+    if (release) release(); // last, as in setImage:
 }
 
 - (BOOL)containsImageForKey:(NSString *)key {
@@ -733,7 +841,7 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
         NSData *data = [_diskCache _itemForKey:key].value;
         UIImage *image = [self imageFromData:data];
         if (image && valid && (type & HJCachesTypeMemory)) {
-            [_fillGuard fillObject:image forKey:key cost:[self imageCost:image] snapshot:snapshot inMemoryCache:_memoryCache];
+            [_fillGuard fillObject:image forKey:key cost:[self imageCost:image] snapshot:snapshot];
         }
         return image;
     }
@@ -741,6 +849,7 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 }
 
 - (void)getImageForKey:(NSString *)key withType:(HJCachesType)type withBlock:(void (^)(UIImage *image, HJCachesType type))block {
+    key = [key copy];
     if (!block) return;
     
     if (!key) {
@@ -767,6 +876,7 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 }
 
 - (void)getImageDataForKey:(NSString *)key withBlock:(void (^)(NSData *imageData))block {
+    key = [key copy];
     if (!key || !block) return;
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -800,13 +910,7 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 #pragma mark - Private
 
 - (NSUInteger)imageCost:(UIImage *)image {
-    CGImageRef cgImage = image.CGImage;
-    if (!cgImage) return 1;
-    CGFloat height = CGImageGetHeight(cgImage);
-    size_t bytesPerRow = CGImageGetBytesPerRow(cgImage);
-    NSUInteger cost = bytesPerRow * height;
-    if (cost == 0) cost = 1;
-    return cost;
+    return _HJImageCodecCost(image);
 }
 
 - (UIImage *)imageFromData:(NSData *)data {

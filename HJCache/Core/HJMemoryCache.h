@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nullable, copy) NSString *name;
 @property (readonly) NSUInteger totalCount;
+/// Saturates at NSUIntegerMax. Trimming compares the full sum.
 @property (readonly) NSUInteger totalCost;
 
 #pragma mark - Limit
@@ -22,6 +23,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property NSUInteger countLimit;
 @property NSUInteger costLimit;
 @property NSTimeInterval ageLimit;
+/// Seconds between two rounds of the auto trim (default 5), which applies the three limits. 0, a negative value, NaN or
+/// infinity turns it off: countLimit and ageLimit are then not applied unless you trim yourself. A value below 0.01
+/// counts as 0.01. A new value takes effect at once.
 @property NSTimeInterval autoTrimInterval;
 @property BOOL shouldRemoveAllObjectsOnMemoryWarning;
 @property BOOL shouldRemoveAllObjectsWhenEnteringBackground;

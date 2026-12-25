@@ -8,6 +8,7 @@
 //
 
 #import <XCTest/XCTest.h>
+#import <sqlite3.h>
 #import <UIKit/UIKit.h>
 #if __has_include(<HJCache/HJCache.h>)
 #import <HJCache/HJCache.h>
@@ -1352,6 +1353,306 @@ static double HJPercentile(NSMutableArray<NSNumber *> *values, double p) {
     [self report:@"kv_read_100KB_file" value:HJMedian(reads) unit:@"us/op"];
     [self report:@"kv_read_2MB_mapped" value:HJMedian(mapped) unit:@"us/op"];
     [self report:@"kv_file_path_for_key" value:HJMedian(paths) unit:@"us/op"];
+}
+
+/// 100 sets of one key in a row (each may be written, the last must win) and of 100 keys, until all are on disk.
+- (void)testB36_ImageSetsOfOneKeyInARow {
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(256, 256)];
+    HJImageCache *images = [[HJImageCache alloc] initWithPath:[self pathNamed:@"b36i"]];
+#if HJ_BENCH_HAS_RESOURCE_CACHE
+    HJResourceCache *resources = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"b36r"]];
+#endif
+    for (NSNumber *oneKey in @[@YES, @NO]) {
+        NSMutableArray *imageTimes = [NSMutableArray array], *resourceTimes = [NSMutableArray array];
+        for (int r = 0; r < kReps; r++) @autoreleasepool {
+            dispatch_group_t group = dispatch_group_create();
+            CFTimeInterval t = CACurrentMediaTime();
+            for (int i = 0; i < 100; i++) {
+                dispatch_group_enter(group);
+                [images setImage:image imageData:nil forKey:[self keyAt:oneKey.boolValue ? 0 : i] withType:HJCachesTypeDisk
+                       withBlock:^{ dispatch_group_leave(group); }];
+            }
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            [imageTimes addObject:@((CACurrentMediaTime() - t) * 1000)];
+#if HJ_BENCH_HAS_RESOURCE_CACHE
+            t = CACurrentMediaTime();
+            __block int left = 100; // completions run on the main thread
+            for (int i = 0; i < 100; i++) {
+                [resources setImage:image forKey:[self keyAt:oneKey.boolValue ? 0 : i] completion:^(HJResourceType type, BOOL ok) { left--; }];
+            }
+            while (left > 0) [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+            [resourceTimes addObject:@((CACurrentMediaTime() - t) * 1000)];
+#endif
+        }
+        NSString *suffix = oneKey.boolValue ? @"same_key" : @"100_keys";
+        [self report:[@"image_set_100_" stringByAppendingString:suffix] value:HJMedian(imageTimes) unit:@"ms"];
+        if (resourceTimes.count) [self report:[@"resource_set_100_" stringByAppendingString:suffix] value:HJMedian(resourceTimes) unit:@"ms"];
+    }
+}
+
+/// Opening an HJImageCache: a new directory, an existing one, an existing one while 20 other caches are open. And the
+/// time setImage: of HJResourceCache holds its caller.
+- (void)testB37_OpenCachesAndSetImageCall {
+    NSMutableArray *created = [NSMutableArray array], *opened = [NSMutableArray array], *crowded = [NSMutableArray array];
+    for (int i = 0; i < 40; i++) @autoreleasepool {
+        CFTimeInterval t = CACurrentMediaTime();
+        HJImageCache *cache = [[HJImageCache alloc] initWithPath:[self pathNamed:[NSString stringWithFormat:@"b37-%d", i]]];
+        [created addObject:@((CACurrentMediaTime() - t) * 1e6)];
+        XCTAssertNotNil(cache);
+    }
+    NSMutableArray *others = [NSMutableArray array];
+    for (NSMutableArray *times in @[opened, crowded]) {
+        for (int i = 0; i < 40; i++) @autoreleasepool {
+            CFTimeInterval t = CACurrentMediaTime();
+            HJImageCache *cache = [[HJImageCache alloc] initWithPath:[self pathNamed:[NSString stringWithFormat:@"b37-%d", i]]];
+            [times addObject:@((CACurrentMediaTime() - t) * 1e6)];
+            XCTAssertNotNil(cache);
+        }
+        for (int i = 0; i < 20 && others.count < 20; i++) {
+            [others addObject:[[HJDiskCache alloc] initWithPath:[self pathNamed:[NSString stringWithFormat:@"b37-o%d", i]]]];
+        }
+    }
+    [self report:@"image_cache_open_new" value:HJMedian(created) unit:@"us"];
+    [self report:@"image_cache_open_existing" value:HJMedian(opened) unit:@"us"];
+    [self report:@"image_cache_open_existing_20_others" value:HJMedian(crowded) unit:@"us"];
+#if HJ_BENCH_HAS_RESOURCE_CACHE
+    HJResourceCache *resources = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"b37r"]];
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(8, 8)];
+    NSMutableArray *calls = [NSMutableArray array];
+    for (int r = 0; r < kReps; r++) @autoreleasepool {
+        __block int left = 1;
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < 500; i++) [resources setImage:image forKey:[self keyAt:i]];
+        [calls addObject:@((CACurrentMediaTime() - t) * 1e6 / 500)];
+        [resources setImage:image forKey:@"last" completion:^(HJResourceType type, BOOL ok) { left = 0; }];
+        while (left > 0) [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    [self report:@"resource_set_image_call" value:HJMedian(calls) unit:@"us/op"];
+#endif
+}
+
+#pragma mark - Directory, format and ownership checks (2026-12-17)
+
+/// The worst case of the ownership check of a removal: 10k files with Chinese names whose rows have no file id (written
+/// by an earlier version, or a restored backup). One by one, and as a batch. And removals of small inline values.
+- (void)testB38_RemovalChecks {
+    NSMutableArray *single = [NSMutableArray array], *batch = [NSMutableArray array], *inlines = [NSMutableArray array];
+    NSString *path = [self pathNamed:@"b38"];
+    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeMixed];
+    NSData *value = [self randomDataOfLength:512];
+    for (int i = 0; i < 10000; i++) @autoreleasepool {
+        [kv saveItemWithKey:[self keyAt:i] value:value filename:[NSString stringWithFormat:@"\u56fe%d.bin", i] extendedData:nil];
+    }
+    sqlite3 *db = NULL;
+    XCTAssertEqual(sqlite3_open([path stringByAppendingPathComponent:@"manifest.sqlite"].UTF8String, &db), SQLITE_OK);
+    sqlite3_busy_timeout(db, 5000);
+    XCTAssertEqual(sqlite3_exec(db, "update manifest set file_id = null;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(db);
+    for (int i = 0; i < 50; i++) @autoreleasepool {
+        CFTimeInterval t = CACurrentMediaTime();
+        XCTAssertTrue([kv removeItemForKey:[self keyAt:i]]);
+        [single addObject:@((CACurrentMediaTime() - t) * 1e3)];
+    }
+    for (int r = 0; r < kReps; r++) @autoreleasepool {
+        NSMutableArray *keys = [NSMutableArray array];
+        for (int i = 0; i < 200; i++) [keys addObject:[self keyAt:50 + r * 200 + i]];
+        CFTimeInterval t = CACurrentMediaTime();
+        XCTAssertTrue([kv removeItemForKeys:keys]);
+        [batch addObject:@((CACurrentMediaTime() - t) * 1e3)];
+    }
+    HJKVStorage *small = [[HJKVStorage alloc] initWithPath:[self pathNamed:@"b38i"] type:HJKVStorageTypeSQLite];
+    for (int r = 0; r < kReps; r++) @autoreleasepool {
+        for (int i = 0; i < 500; i++) [small saveItemWithKey:[self keyAt:i] value:value];
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < 500; i++) [small removeItemForKey:[self keyAt:i]];
+        [inlines addObject:@((CACurrentMediaTime() - t) * 1e6 / 500)];
+    }
+    [self report:@"kv_remove_no_id_unicode_10k_first" value:[single.firstObject doubleValue] unit:@"ms"];
+    [self report:@"kv_remove_no_id_unicode_10k" value:HJMedian(single) unit:@"ms/op"];
+    [self report:@"kv_remove_200_no_id_unicode_10k" value:HJMedian(batch) unit:@"ms"];
+    [self report:@"kv_remove_inline" value:HJMedian(inlines) unit:@"us/op"];
+}
+
+/// The rebuild of a damaged database (see HJKVStorage "Damaged database"): the storage is locked that long. Run on a
+/// sound one: the copy is the same. n/a before it existed.
+- (void)testB39_DatabaseRebuild {
+    SEL repair = NSSelectorFromString(@"_repairDamage");
+    const int counts[] = {10000, 20000}, lengths[] = {2000, 10000};
+    NSArray *names = @[@"kv_rebuild_20MB", @"kv_rebuild_200MB"];
+    for (int c = 0; c < 2; c++) @autoreleasepool {
+        HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:[self pathNamed:[NSString stringWithFormat:@"b39-%d", c]] type:HJKVStorageTypeSQLite];
+        if (![kv respondsToSelector:repair]) {
+            [self reportNA:names[c]];
+            continue;
+        }
+        for (int i = 0; i < counts[c]; i++) @autoreleasepool {
+            [kv saveItemWithKey:[self keyAt:i] value:[self randomDataOfLength:lengths[c]]];
+        }
+        NSMutableArray *runs = [NSMutableArray array];
+        for (int r = 0; r < kReps; r++) @autoreleasepool {
+            [kv setValue:@YES forKey:@"_damaged"];
+            CFTimeInterval t = CACurrentMediaTime();
+            ((void (*)(id, SEL))[kv methodForSelector:repair])(kv, repair);
+            [runs addObject:@((CACurrentMediaTime() - t) * 1e3)];
+        }
+        XCTAssertEqual([kv getItemsCount], counts[c]);
+        [self report:names[c] value:HJMedian(runs) unit:@"ms"];
+    }
+}
+
+/// Reads of archived objects (the default NSKeyedArchiver path of HJDiskCache, as HJCommonCache uses it).
+/// HJCommonCache: 100 async stores of one key in a row (queued writes of a key change the disk once), of 100 keys, and
+/// 100 sync sets of one key (each changes the disk).
+- (void)testB41_CommonCacheSetsOfOneKey {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"b41"]];
+    NSMutableData *blob = [NSMutableData dataWithLength:40 * 1024];
+    arc4random_buf(blob.mutableBytes, blob.length);
+    for (NSNumber *oneKey in @[@YES, @NO]) {
+        NSMutableArray *times = [NSMutableArray array];
+        for (int r = 0; r < kReps; r++) @autoreleasepool {
+            dispatch_group_t group = dispatch_group_create();
+            CFTimeInterval t = CACurrentMediaTime();
+            for (int i = 0; i < 100; i++) {
+                dispatch_group_enter(group);
+                [cache storeObject:blob forKey:[self keyAt:oneKey.boolValue ? 0 : i] completion:^(BOOL stored) { dispatch_group_leave(group); }];
+            }
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            [times addObject:@((CACurrentMediaTime() - t) * 1000)];
+        }
+        [self report:[@"common_store_100_" stringByAppendingString:oneKey.boolValue ? @"same_key" : @"100_keys"] value:HJMedian(times) unit:@"ms"];
+    }
+    NSMutableArray *times = [NSMutableArray array];
+    for (int r = 0; r < kReps; r++) @autoreleasepool {
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < 100; i++) [cache setObject:blob forKey:[self keyAt:0]];
+        [times addObject:@((CACurrentMediaTime() - t) * 1000)];
+    }
+    [self report:@"common_set_sync_100_same_key" value:HJMedian(times) unit:@"ms"];
+}
+
+- (void)testB40_ReadHitArchived {
+    HJDiskCache *cache = [[HJDiskCache alloc] initWithPath:[self pathNamed:@"b40"]];
+    const int n = 500;
+    for (int i = 0; i < n; i++) [cache setObject:@{@"index": @(i), @"name": [self keyAt:i]} forKey:[self keyAt:i]];
+    NSMutableArray *runs = [NSMutableArray array];
+    for (int r = 0; r < kReps; r++) {
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < n; i++) @autoreleasepool { XCTAssertNotNil([cache objectForKey:[self keyAt:i]]); }
+        [runs addObject:@((CACurrentMediaTime() - t) / n * 1e6)];
+    }
+    [self report:@"read_hit_archived" value:HJMedian(runs) unit:@"us/op"];
+}
+
+
+/// HJCommonCache: 100 async stores of one key in a row, 2 MB each: time until all called back, and the highest
+/// footprint of all rounds above the start of the first one (sampled every 0.2 ms; memory a round leaves behind counts).
+- (void)testB42_CommonCacheLargeSetsOfOneKey {
+    [self measureLargeSetsOfKeys:1 times:100 name:@"common_store_100x2MB_same_key"];
+}
+
+/// The same for 50 keys, each written 4 times in turn (key 0...49, then again).
+- (void)testB43_CommonCacheLargeSetsOfManyKeys {
+    [self measureLargeSetsOfKeys:50 times:4 name:@"common_store_50_keys_4x2MB"];
+}
+
+- (void)measureLargeSetsOfKeys:(int)keys times:(int)count name:(NSString *)name {
+    NSMutableArray *times = [NSMutableArray array];
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:name]];
+    NSMutableData *blob = [NSMutableData dataWithLength:2 * 1024 * 1024];
+    arc4random_buf(blob.mutableBytes, blob.length);
+    uint64_t before = HJFootprint();
+    __block uint64_t peak = before;
+    for (int r = 0; r < kReps; r++) @autoreleasepool {
+        __block atomic_bool stop = false;
+        dispatch_semaphore_t sampled = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            while (!atomic_load(&stop)) {
+                peak = MAX(peak, HJFootprint());
+                usleep(200);
+            }
+            dispatch_semaphore_signal(sampled);
+        });
+        dispatch_group_t group = dispatch_group_create();
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < keys * count; i++) {
+            dispatch_group_enter(group);
+            [cache storeObject:blob forKey:[self keyAt:i % keys] completion:^(BOOL stored) { dispatch_group_leave(group); }];
+        }
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        [times addObject:@((CACurrentMediaTime() - t) * 1000)];
+        atomic_store(&stop, true);
+        dispatch_semaphore_wait(sampled, DISPATCH_TIME_FOREVER);
+    }
+    [self report:name value:HJMedian(times) unit:@"ms"];
+    [self report:[name stringByAppendingString:@"_peak"] value:(peak - before) / 1048576.0 unit:@"MB"];
+}
+
+
+/// HJImageCache / HJResourceCache calls that change memory (the time of the call): replacing an image in memory, setting
+/// it in memory and on disk, removing it.
+- (void)testB44_ImageMemoryChangeCalls {
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(16, 16)];
+    HJImageCache *cache = [[HJImageCache alloc] initWithPath:[self pathNamed:@"b44"]];
+    NSMutableArray *replace = [NSMutableArray array], *all = [NSMutableArray array], *remove = [NSMutableArray array];
+    for (int r = 0; r < kReps; r++) @autoreleasepool {
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < 20000; i++) [cache setImage:image imageData:nil forKey:[self keyAt:i % 100] withType:HJCachesTypeMemory withBlock:nil];
+        [replace addObject:@((CACurrentMediaTime() - t) * 1e6 / 20000)];
+        t = CACurrentMediaTime();
+        for (int i = 0; i < 20000; i++) [cache removeImageForKey:[self keyAt:i % 100] withType:HJCachesTypeMemory];
+        [remove addObject:@((CACurrentMediaTime() - t) * 1e6 / 20000)];
+        dispatch_group_t group = dispatch_group_create();
+        t = CACurrentMediaTime();
+        for (int i = 0; i < 200; i++) {
+            dispatch_group_enter(group);
+            [cache setImage:image imageData:nil forKey:[self keyAt:i % 100] withType:HJCachesTypeAll withBlock:^{ dispatch_group_leave(group); }];
+        }
+        [all addObject:@((CACurrentMediaTime() - t) * 1e6 / 200)];
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    }
+    [self report:@"image_set_memory_call" value:HJMedian(replace) unit:@"us/op"];
+    [self report:@"image_remove_memory_call" value:HJMedian(remove) unit:@"us/op"];
+    [self report:@"image_set_all_call" value:HJMedian(all) unit:@"us/op"];
+}
+
+
+/// removeAllImages while a 100 MB image is written, and memory sets on the main thread meanwhile (the longest one).
+- (void)testB45_MemorySetsDuringAClear {
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(16, 16)];
+    NSMutableData *data = [UIImageJPEGRepresentation(image, 0.9) mutableCopy];
+    [data increaseLengthBy:100 * 1024 * 1024]; // still decodes: the bytes after the image are ignored
+    UIImage *big = [UIImage imageWithData:data];
+    HJImageCache *cache = [[HJImageCache alloc] initWithPath:[self pathNamed:@"b45"]];
+    NSMutableArray *worst = [NSMutableArray array], *clear = [NSMutableArray array], *clearIdle = [NSMutableArray array];
+    for (int r = 0; r < 11; r++) @autoreleasepool {
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_enter(group);
+        [cache setImage:big imageData:data forKey:@"big" withType:HJCachesTypeDisk withBlock:^{ dispatch_group_leave(group); }];
+        __block CFTimeInterval cleared = 0;
+        dispatch_group_enter(group);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CFTimeInterval t = CACurrentMediaTime();
+            [cache removeAllImages];
+            cleared = CACurrentMediaTime() - t;
+            dispatch_group_leave(group);
+        });
+        CFTimeInterval longest = 0;
+        for (int i = 0; dispatch_group_wait(group, DISPATCH_TIME_NOW) != 0; i++) {
+            CFTimeInterval t = CACurrentMediaTime();
+            [cache setImage:image imageData:nil forKey:[self keyAt:i % 100] withType:HJCachesTypeMemory withBlock:nil];
+            longest = MAX(longest, CACurrentMediaTime() - t);
+            [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.distantPast]; // completions
+            usleep(50);
+        }
+        [worst addObject:@(longest * 1e3)];
+        [clear addObject:@(cleared * 1e3)];
+        CFTimeInterval t = CACurrentMediaTime();
+        for (int i = 0; i < 20; i++) [cache removeAllImages];
+        [clearIdle addObject:@((CACurrentMediaTime() - t) * 1e3 / 20)];
+    }
+    [self report:@"image_memory_set_longest_during_clear" value:HJMedian(worst) unit:@"ms"];
+    [self report:@"image_clear_during_large_write" value:HJMedian(clear) unit:@"ms"];
+    [self report:@"image_clear_idle" value:HJMedian(clearIdle) unit:@"ms"];
 }
 
 @end

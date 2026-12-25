@@ -9,10 +9,12 @@
 #import "HJDiskCache.h"
 #import "HJMemoryCache.h"
 #import <AVFoundation/AVFoundation.h>
-#import <CommonCrypto/CommonCrypto.h>
 #import <ImageIO/ImageIO.h>
-#import <MobileCoreServices/MobileCoreServices.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <os/lock.h>
+#import <stdatomic.h>
 #import <pthread/pthread.h>
+#import <sys/stat.h>
 
 HJResourceType const HJResourceTypeImage = @"image";
 HJResourceType const HJResourceTypeVideo = @"video";
@@ -42,25 +44,37 @@ extern void _HJImageCodecAsync(dispatch_block_t block);
 
 /// Implemented in HJImageCache.m (see "Memory fill after a disk read" there).
 @interface _HJMemoryFillGuard : NSObject
+- (instancetype)initWithMemoryCache:(HJMemoryCache *)memoryCache;
+- (void)followChanges:(nullable id)changes;
 - (uint64_t)snapshotForKey:(NSString *)key valid:(BOOL *)valid;
-- (void)fillObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)snapshot
-     inMemoryCache:(HJMemoryCache *)memoryCache;
+- (void)fillObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)snapshot;
 - (void)beginWriteForKey:(NSString *)key;
 - (void)endWriteForKey:(NSString *)key;
 - (void)beginWriteAll;
 - (void)endWriteAll;
 @end
 
+@interface HJMemoryCache ()
+/// See HJMemoryCache+Private.h.
+- (void)_setObject:(nullable id)object forKey:(id)key cost:(NSUInteger)cost writeToken:(nullable NSObject *)token
+      releaseAfter:(dispatch_block_t _Nullable __strong * _Nullable)release;
+- (nullable dispatch_block_t)_detachAllForRelease;
+- (void)_removeAllObjectsExceptForKeys:(NSArray *)keys releaseAfter:(dispatch_block_t _Nullable __strong * _Nullable)release;
+@end
+
 @interface HJDiskCache ()
 /// See "Wrappers of one path" in HJDiskCache.m: 1 claimed, 0 already this format, -1 refused.
 - (int)_claimFormat:(int)format fileNameBlock:(nullable NSString *(^)(NSString *key))fileNameBlock;
 - (nullable HJKVStorageItem *)_itemForKey:(NSString *)key;
+/// Implemented in HJDiskCache.m: for HJMemoryCache's _followChanges:.
+- (nullable id)_keyChanges;
 - (BOOL)_setValue:(NSData *)value filename:(nullable NSString *)filename extendedData:(nullable NSData *)extendedData forKey:(NSString *)key;
 - (BOOL)_setFileAtPath:(NSString *)path moveFile:(BOOL)moveFile filename:(nullable NSString *)filename
           extendedData:(nullable NSData *)extendedData forKey:(NSString *)key;
 - (nullable NSString *)_dataFilePathForKey:(NSString *)key;
 - (unsigned long long)_storedSizeForKey:(NSString *)key;
 - (nullable NSData *)_extendedDataForKey:(NSString *)key;
+- (BOOL)_takeItemForKey:(NSString *)key copy:(BOOL (^)(HJKVStorageItem *item, NSString * _Nullable path))copy;
 @end
 
 #pragma mark - Signatures
@@ -177,63 +191,40 @@ static NSData *HJHeaderOfFile(NSString *path) {
 
 #pragma mark - Uniform type identifiers
 
-// The values of kUTTypeImage, kUTTagClassMIMEType ... (the C API is used: UTType needs iOS 14)
 static NSString *const HJUTIImage = @"public.image";
 static NSString *const HJUTIMovie = @"public.movie";
 static NSString *const HJUTIAudio = @"public.audio";
-#define HJTagMIME CFSTR("public.mime-type")
-#define HJTagExtension CFSTR("public.filename-extension")
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-
-static NSString *HJUTIForTag(CFStringRef tagClass, NSString *tag) {
+/// `tagClass`: UTTagClassMIMEType or UTTagClassFilenameExtension.
+static NSString *HJUTIForTag(NSString *tagClass, NSString *tag) {
     if (tag.length == 0) return nil;
-    if (CFEqual(tagClass, HJTagMIME)) {
+    if ([tagClass isEqualToString:UTTagClassMIMEType]) {
         NSRange semicolon = [tag rangeOfString:@";"]; // "image/png; charset=..."
         if (semicolon.location != NSNotFound) tag = [tag substringToIndex:semicolon.location];
         tag = [[tag stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+        if (tag.length == 0) return nil;
     }
-    CFStringRef uti = UTTypeCreatePreferredIdentifierForTag(tagClass, (__bridge CFStringRef)tag, NULL);
-    NSString *result = (__bridge_transfer NSString *)uti;
-    if ([result hasPrefix:@"dyn."]) return nil; // not a known type
-    return result;
+    UTType *type = [UTType typeWithTag:tag tagClass:tagClass conformingToType:nil];
+    return type.isDynamic ? nil : type.identifier; // dynamic: not a known type
 }
 
 static BOOL HJUTIConforms(NSString *uti, NSString *to) {
     if (!uti || !to) return NO;
-    return UTTypeConformsTo((__bridge CFStringRef)uti, (__bridge CFStringRef)to);
+    if ([uti caseInsensitiveCompare:to] == NSOrderedSame) return YES; // also one the system does not know
+    UTType *type = [UTType typeWithIdentifier:uti], *other = [UTType typeWithIdentifier:to];
+    return type && other && [type conformsToType:other];
 }
 
 static NSString *HJExtensionForUTI(NSString *uti) {
-    if (!uti) return nil;
-    return (__bridge_transfer NSString *)UTTypeCopyPreferredTagWithClass((__bridge CFStringRef)uti, HJTagExtension);
+    return uti ? [UTType typeWithIdentifier:uti].preferredFilenameExtension : nil;
 }
-
-#pragma clang diagnostic pop
 
 #pragma mark - File names
 
-static NSString *HJResourceSafeBaseName(NSString *key) {
-    BOOL safe = key.length > 0 &&
-                [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 200 &&
-                ![key hasPrefix:@"."] &&
-                [key rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location == NSNotFound;
-    if (safe) return key;
-    const char *str = key.UTF8String ?: "";
-    unsigned char r[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(str, (CC_LONG)strlen(str), r);
-    static const char table[] = "0123456789abcdef";
-    char hex[CC_SHA256_DIGEST_LENGTH * 2];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-        hex[i * 2] = table[r[i] >> 4];
-        hex[i * 2 + 1] = table[r[i] & 0x0F];
-    }
-    return [[NSString alloc] initWithBytes:hex length:sizeof(hex) encoding:NSASCIIStringEncoding];
-}
+extern NSString *_HJCacheSafeBaseName(NSString *key); // HJImageCache.m
 
 static NSString *HJResourceFileName(NSString *key, NSString *ext) {
-    NSString *base = HJResourceSafeBaseName(key);
+    NSString *base = _HJCacheSafeBaseName(key);
     BOOL usableExt = ext.length > 0 && ext.length <= 16 &&
                      [ext rangeOfCharacterFromSet:[NSCharacterSet alphanumericCharacterSet].invertedSet].location == NSNotFound;
     return usableExt ? [base stringByAppendingFormat:@".%@", ext.lowercaseString] : base;
@@ -279,7 +270,7 @@ static NSString *HJResourceFileName(NSString *key, NSString *ext) {
     copy.costLimit = _costLimit;
     copy.ageLimit = _ageLimit;
     copy.freeDiskSpaceLimit = _freeDiskSpaceLimit;
-    copy.contentTypes = _contentTypes;
+    copy.contentTypes = _contentTypes ? [[NSArray alloc] initWithArray:_contentTypes copyItems:YES] : nil;
     copy.headerMatcher = _headerMatcher;
     return copy;
 }
@@ -294,6 +285,15 @@ static NSString *HJResourceFileName(NSString *key, NSString *ext) {
 
 #pragma mark - HJResourceCache
 
+/// A write that changes the disk later (see "Pending writes").
+@interface _HJPendingWrite : NSObject {
+@public
+    uint64_t sequence; // its place among the calls (see "Order of the calls")
+}
+@end
+@implementation _HJPendingWrite
+@end
+
 static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
 
 @implementation HJResourceCache {
@@ -302,9 +302,13 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     NSMutableDictionary<HJResourceType, HJResourceBucketConfiguration *> *_configs;
     NSMutableDictionary<HJResourceType, HJDiskCache *> *_disks;                     // opened buckets
     NSMutableSet<HJResourceType> *_refused;                                         // buckets whose directory another format holds
-    BOOL _used;                                                                     // registration closed
+    atomic_bool _used;                                                              // registration closed (see `_closeRegistration`)
     dispatch_queue_t _queue;                                                        // writes and removals, in order
-    NSMutableDictionary<NSString *, id> *_encodingImages;                           // on `_queue`: see "Image encoding"
+    NSMutableDictionary<HJResourceType, NSMutableDictionary<NSString *, NSMutableArray<_HJPendingWrite *> *> *> *_pendingWrites; // on `_queue`: see "Pending writes"
+    os_unfair_lock _orderLock;                                                      // see "Order of the calls"
+    uint64_t _sequence;
+    uint64_t _turn;                                                                 // on `_queue`: sequence of the last write that had its turn
+    NSMutableDictionary<NSString *, NSNumber *> *_imagesInMemory;                   // key -> sequence of its last setImage:, until that ended
     _HJMemoryFillGuard *_fillGuard;                                                 // image memory fills after disk reads
     _HJImageReadCoalescer *_readCoalescer;                                          // async image reads of one key
 }
@@ -317,10 +321,23 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     return [self initWithPath:path];
 }
 
+// Both initializers are designated, and none calls the other: a Swift subclass that overrides only the older one has a
+// stub for the other that traps.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-designated-initializers"
 - (instancetype)initWithPath:(NSString *)path {
+    return [self _initWithPath:path multiProcess:NO];
+}
+
+- (instancetype)initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
+    return [self _initWithPath:path multiProcess:multiProcess];
+}
+
+- (instancetype)_initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
     if (path.length == 0) return nil;
     self = [super init];
     if (!self) return nil;
+    _multiProcess = multiProcess;
     _path = [path copy];
     pthread_mutex_init(&_lock, NULL);
     _types = [NSMutableArray new];
@@ -328,7 +345,9 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     _disks = [NSMutableDictionary new];
     _refused = [NSMutableSet new];
     _queue = dispatch_queue_create("com.hj.cache.resource", DISPATCH_QUEUE_SERIAL);
-    _encodingImages = [NSMutableDictionary new];
+    _pendingWrites = [NSMutableDictionary new];
+    _orderLock = OS_UNFAIR_LOCK_INIT;
+    _imagesInMemory = [NSMutableDictionary new];
     dispatch_queue_set_specific(_queue, kHJResourceQueueKey, (__bridge void *)self, NULL);
 
     const NSUInteger MB = 1024 * 1024;
@@ -350,11 +369,15 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     memory.costLimit = (NSUInteger)MIN([NSProcessInfo processInfo].physicalMemory / 8, 256ULL * MB);
     memory.ageLimit = 12 * 60 * 60;
     _imageMemoryCache = memory;
-    _fillGuard = [_HJMemoryFillGuard new];
+    _fillGuard = [[_HJMemoryFillGuard alloc] initWithMemoryCache:memory];
+    // The bucket is opened later, and may be shared with other processes without `multiProcess` too (another cache of this
+    // process has it open so). To follow the changes only from then on would empty the memory, with images just set.
+    [_fillGuard followChanges:nil];
     _readCoalescer = [_HJImageReadCoalescer new];
     _HJImageCodecPrepare();
     return self;
 }
+#pragma clang diagnostic pop
 
 - (void)dealloc {
     pthread_mutex_destroy(&_lock);
@@ -369,8 +392,9 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
 
 - (BOOL)registerType:(HJResourceType)type configuration:(HJResourceBucketConfiguration *)configuration {
     if (type.length == 0 || ![configuration isValid]) return NO;
+    type = [type copy];
     pthread_mutex_lock(&_lock);
-    BOOL ok = !_used;
+    BOOL ok = !atomic_load(&_used);
     if (ok) {
         for (HJResourceType other in _types) {
             // two types in one directory would share one database
@@ -386,6 +410,13 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     return ok;
 }
 
+/// Called when a read or a write is asked for, not when it runs: it must find the configurations of that moment.
+/// Without `_lock`, which is held while a bucket is opened. A registration going on at the same time ends first: the
+/// request needs `_lock` to get at the configurations.
+- (void)_closeRegistration {
+    atomic_store(&_used, true);
+}
+
 - (HJResourceBucketConfiguration *)configurationForType:(HJResourceType)type {
     if (!type) return nil;
     pthread_mutex_lock(&_lock);
@@ -398,22 +429,49 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     return [self _diskForType:type create:YES];
 }
 
+/// The type registered before `type` whose directory is the same one (a symlink), nil if there is none. Two buckets
+/// in one directory would be one storage: a move between them, or clearing one, would delete what the other holds.
+/// Call with `_lock` held.
+- (HJResourceType)_typeSharingDirectory:(NSString *)directory ofType:(HJResourceType)type {
+    struct stat st, other;
+    if (stat(directory.fileSystemRepresentation, &st) != 0) return nil;
+    for (HJResourceType earlier in _types) {
+        if ([earlier isEqualToString:type]) break;
+        NSString *path = [_path stringByAppendingPathComponent:_configs[earlier].directoryName];
+        if (stat(path.fileSystemRepresentation, &other) == 0 && other.st_ino == st.st_ino && other.st_dev == st.st_dev) return earlier;
+    }
+    return nil;
+}
+
 /// The disk cache of a bucket, opened on first use. `create` NO: nil when the bucket's directory does not exist
 /// (a read never creates an empty database).
 - (HJDiskCache *)_diskForType:(HJResourceType)type create:(BOOL)create {
     if (!type) return nil;
     pthread_mutex_lock(&_lock);
-    _used = YES;
+    [self _closeRegistration];
     HJDiskCache *disk = _disks[type];
     HJResourceBucketConfiguration *config = (disk || [_refused containsObject:type]) ? nil : _configs[type];
     if (config) {
         NSString *directory = [_path stringByAppendingPathComponent:config.directoryName];
-        if (create || [[NSFileManager defaultManager] fileExistsAtPath:directory]) {
-            disk = [[HJDiskCache alloc] initWithPath:directory storageType:config.storageType inlineThreshold:config.inlineThreshold];
+        HJResourceType shared = [self _typeSharingDirectory:directory ofType:type];
+        if (shared) {
+            NSLog(@"HJResourceCache: the bucket %@ (%@) is the directory of %@ too; it is not used.", directory, type, shared);
+            [_refused addObject:[type copy]];
+        } else if (create || [[NSFileManager defaultManager] fileExistsAtPath:directory]) {
+            disk = [[HJDiskCache alloc] initWithPath:directory storageType:config.storageType inlineThreshold:config.inlineThreshold multiProcess:_multiProcess];
+            // One instance per real directory: a bucket of this cache may have it already, when a symlink was changed
+            // after that bucket was opened (the check above sees where the links point now).
+            for (HJResourceType other in _disks) {
+                if (disk && _disks[other] == disk) {
+                    NSLog(@"HJResourceCache: the bucket %@ (%@) is the directory of %@ too; it is not used.", directory, type, other);
+                    [_refused addObject:[type copy]];
+                    disk = nil;
+                }
+            }
             // raw data; refused when the directory holds HJCommonCache's archived objects (see HJDiskCache.m)
-            int claim = disk ? [disk _claimFormat:2 fileNameBlock:^NSString *(NSString *key) { return HJResourceSafeBaseName(key); }] : -1;
+            int claim = disk ? [disk _claimFormat:2 fileNameBlock:^NSString *(NSString *key) { return _HJCacheSafeBaseName(key); }] : -1;
             if (claim < 0) {
-                if (disk) [_refused addObject:type]; // logged once by HJDiskCache
+                if (disk) [_refused addObject:[type copy]]; // logged once by HJDiskCache
                 disk = nil;
             } else if (claim == 0) {
                 // Another HJResourceCache (or a raw cache) of this path opened it first: its limits are kept, one
@@ -434,6 +492,7 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
             }
         }
     }
+    if (config && disk.multiProcess && [type isEqualToString:HJResourceTypeImage]) [_fillGuard followChanges:[disk _keyChanges]];
     pthread_mutex_unlock(&_lock);
     return disk;
 }
@@ -478,7 +537,7 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     if (path.length == 0) return nil;
     HJResourceType type = HJSniff(HJHeaderOfFile(path), NULL);
     if (type) return type;
-    NSString *uti = HJUTIForTag(HJTagExtension, path.pathExtension);
+    NSString *uti = HJUTIForTag(UTTagClassFilenameExtension, path.pathExtension);
     if (HJUTIConforms(uti, HJUTIImage)) return HJResourceTypeImage;
     if (HJUTIConforms(uti, HJUTIMovie)) return HJResourceTypeVideo;
     if (HJUTIConforms(uti, HJUTIAudio)) return HJResourceTypeAudio;
@@ -504,8 +563,8 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
                            ext:(NSString **)extOut {
     NSString *sniffedExt = nil;
     HJResourceType sniffed = header.length ? HJSniff(header, &sniffedExt) : nil;
-    NSString *mimeUTI = HJUTIForTag(HJTagMIME, mimeType);
-    NSString *extUTI = HJUTIForTag(HJTagExtension, fileExtension);
+    NSString *mimeUTI = HJUTIForTag(UTTagClassMIMEType, mimeType);
+    NSString *extUTI = HJUTIForTag(UTTagClassFilenameExtension, fileExtension);
     NSString *ext = sniffedExt ?: (HJExtensionForUTI(mimeUTI) ?: (fileExtension.length ? fileExtension : HJExtensionForUTI(extUTI)));
     if (extOut) *extOut = ext;
 
@@ -561,51 +620,138 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
 
 #pragma mark Write
 
+/*
+ Order of the calls
+ ------------------
+ A change of an image on disk takes the previous image out of memory, but only once the disk has changed: a write that
+ failed must leave the image readable (it may be nowhere else). `setImage:` puts its image in memory at once, before
+ its turn on `_queue`, so by then memory may hold an image newer than the change, which has to stay. So every write
+ takes a sequence number when it is called, under `_orderLock` together with the memory change and the dispatch to
+ `_queue`: the numbers, the memory cache and the queue agree on the order. `_imagesInMemory` has the number of the
+ last `setImage:` of a key until that write has ended. Removals and moves wait for their turn with dispatch_sync, outside
+ of the lock: what was called before them is what has had its turn when they run (`_turn`).
+ An image taken out of memory is released after `_orderLock`: its dealloc may run user code that writes the cache.
+ */
+
+/// Dispatches `block` to `_queue` with the next sequence number. `image`: put in memory now (setImage:).
+- (void)_enqueueWrite:(void (^)(uint64_t sequence))block image:(UIImage *)image cost:(NSUInteger)cost forKey:(NSString *)key {
+    [self _closeRegistration];
+    dispatch_block_t release = nil;
+    os_unfair_lock_lock(&_orderLock);
+    uint64_t sequence = ++_sequence;
+    if (image) {
+        _imagesInMemory[key] = @(sequence);
+        [_imageMemoryCache _setObject:image forKey:key cost:cost writeToken:nil releaseAfter:&release];
+    }
+    dispatch_async(_queue, ^{
+        self->_turn = sequence;
+        block(sequence);
+    });
+    os_unfair_lock_unlock(&_orderLock);
+    if (release) release();
+}
+
+/// A `setImage:` has ended (stored, failed or replaced).
+- (void)_endImageInMemory:(uint64_t)sequence forKey:(NSString *)key {
+    os_unfair_lock_lock(&_orderLock);
+    if (_imagesInMemory[key].unsignedLongLongValue == sequence) [_imagesInMemory removeObjectForKey:key];
+    os_unfair_lock_unlock(&_orderLock);
+}
+
+/// The write `sequence` changed the image on disk: the one in memory goes, unless a later `setImage:` put it there.
+- (void)_removeImageInMemoryBefore:(uint64_t)sequence forKey:(NSString *)key {
+    dispatch_block_t release = nil;
+    os_unfair_lock_lock(&_orderLock);
+    if (_imagesInMemory[key].unsignedLongLongValue < sequence) {
+        [_imageMemoryCache _setObject:nil forKey:key cost:0 writeToken:nil releaseAfter:&release];
+    }
+    os_unfair_lock_unlock(&_orderLock);
+    if (release) release();
+}
+
+/// removeAllObjects for the images, except those of a `setImage:` that has not had its turn. Runs on `_queue`.
+- (void)_removeAllImagesInMemory {
+    dispatch_block_t release = nil;
+    os_unfair_lock_lock(&_orderLock);
+    NSMutableArray<NSString *> *later = [NSMutableArray new];
+    for (NSString *key in _imagesInMemory) {
+        if (_imagesInMemory[key].unsignedLongLongValue > _turn) [later addObject:key];
+    }
+    if (later.count) [_imageMemoryCache _removeAllObjectsExceptForKeys:later releaseAfter:&release];
+    else release = [_imageMemoryCache _detachAllForRelease];
+    os_unfair_lock_unlock(&_orderLock);
+    if (release) release();
+}
+
 - (void)setData:(NSData *)data forKey:(NSString *)key type:(HJResourceType)type mimeType:(NSString *)mimeType
    extendedData:(NSData *)extendedData completion:(void (^)(HJResourceType, BOOL))completion {
     if (!key || data.length == 0) { HJComplete(completion, nil, NO); return; }
+    key = [key copy];
+    type = [type copy];
     NSData *value = [data copy];
-    __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
-        __strong typeof(_self) self = _self;
-        if (!self) { HJComplete(completion, nil, NO); return; }
+    mimeType = [mimeType copy];
+    extendedData = [extendedData copy];
+    [self _enqueueWrite:^(uint64_t sequence) {
         NSString *ext = nil;
         HJResourceType stored = [self _resolveType:type header:HJHeaderOfData(value) data:value mimeType:mimeType fileExtension:nil ext:&ext];
-        BOOL ok = [self _storeValue:value filePath:nil moveFile:NO forKey:key type:stored ext:ext extendedData:extendedData];
+        BOOL ok = [self _storeNow:value filePath:nil forKey:key type:stored ext:ext extendedData:extendedData sequence:sequence];
         HJComplete(completion, stored, ok);
-    });
+    } image:nil cost:0 forKey:key];
 }
 
 - (void)setFileAtPath:(NSString *)path forKey:(NSString *)key type:(HJResourceType)type
          extendedData:(NSData *)extendedData completion:(void (^)(HJResourceType, BOOL))completion {
     if (!key || path.length == 0) { HJComplete(completion, nil, NO); return; }
+    key = [key copy];
+    type = [type copy];
     NSString *source = [path copy];
-    __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{
-        __strong typeof(_self) self = _self;
-        if (!self) { HJComplete(completion, nil, NO); return; }
+    extendedData = [extendedData copy];
+    [self _enqueueWrite:^(uint64_t sequence) {
         NSData *header = HJHeaderOfFile(source);
         if (!header) { HJComplete(completion, nil, NO); return; } // missing or unreadable
         NSString *ext = nil;
         HJResourceType stored = [self _resolveType:type header:header data:nil mimeType:nil fileExtension:source.pathExtension ext:&ext];
-        BOOL ok = [self _storeValue:nil filePath:source moveFile:NO forKey:key type:stored ext:ext extendedData:extendedData];
+        BOOL ok = [self _storeNow:nil filePath:source forKey:key type:stored ext:ext extendedData:extendedData sequence:sequence];
         HJComplete(completion, stored, ok);
-    });
+    } image:nil cost:0 forKey:key];
 }
 
 /*
- Image encoding
+ Pending writes
  --------------
- `setImage:` encodes on the codec queue (see HJImageCache.m), not on `_queue`: a removal or a write asked meanwhile
- (`_sync` from the main thread included) waits for the disk only, not for the encodes queued before it. The order of
- the writes and removals of a key is kept by a turn taken on `_queue` in call order: the set puts a token for the
- key in `_encodingImages` there, every later change of the image of the key (a write, a removal, removeAll) takes it
- out when it runs there, and the encoded data is written, on `_queue`, only if its token is still in place. A later
- change therefore wins whether it runs before or after the encode ends; an earlier one has run before the token.
+ `setImage:` encodes and `setAsset:` fetches outside of `_queue`, so removals and other writes do not wait for them.
+ The order of the changes of a key is kept by a list per bucket and key, in call order (everything here runs on
+ `_queue`): the call appends a write, and the data is stored later only if the write is still in the list.
+ - A change that succeeded (a write, a removal, removeAll) takes out the writes asked for before it: the later wins.
+ - A write that failed (Photos could not deliver, encoding or disk error) takes out only itself. An earlier one still
+   pending is stored: it must not be lost to a write that stored nothing.
  */
-- (void)_invalidateEncodingImageForKey:(NSString *)key {
-    if (key) [_encodingImages removeObjectForKey:key];
-    else [_encodingImages removeAllObjects];
+- (void)_addPendingWrite:(_HJPendingWrite *)write forKey:(NSString *)key type:(HJResourceType)type {
+    NSMutableDictionary *keys = _pendingWrites[type];
+    if (!keys) _pendingWrites[type] = keys = [NSMutableDictionary new];
+    NSMutableArray *writes = keys[key];
+    if (!writes) keys[key] = writes = [NSMutableArray new];
+    [writes addObject:write];
+}
+
+- (BOOL)_isPendingWrite:(_HJPendingWrite *)write forKey:(NSString *)key type:(HJResourceType)type {
+    NSArray *writes = _pendingWrites[type][key]; // nil when there is none: a message to it would return index 0
+    return writes && [writes indexOfObjectIdenticalTo:write] != NSNotFound;
+}
+
+/// Takes `write` out, and the earlier ones too if it was stored.
+- (void)_endPendingWrite:(_HJPendingWrite *)write stored:(BOOL)stored forKey:(NSString *)key type:(HJResourceType)type {
+    NSMutableArray *writes = _pendingWrites[type][key];
+    NSUInteger index = writes ? [writes indexOfObjectIdenticalTo:write] : NSNotFound;
+    if (index == NSNotFound) return;
+    [writes removeObjectsInRange:stored ? NSMakeRange(0, index + 1) : NSMakeRange(index, 1)];
+    if (writes.count == 0) [_pendingWrites[type] removeObjectForKey:key];
+}
+
+/// Every pending write of the key (nil: of the bucket) was asked for before the change that runs now.
+- (void)_cancelPendingWritesForKey:(NSString *)key type:(HJResourceType)type {
+    if (key) [_pendingWrites[type] removeObjectForKey:key];
+    else [_pendingWrites removeObjectForKey:type];
 }
 
 - (void)setImage:(UIImage *)image forKey:(NSString *)key {
@@ -619,22 +765,18 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
     _HJMemoryFillGuard *guard = _fillGuard;
     NSUInteger cost = _HJImageCodecCost(image);
     [guard beginWriteForKey:key];
-    [_imageMemoryCache setObject:image forKey:key withCost:cost];
-    id token = [NSObject new];
+    _HJPendingWrite *write = [_HJPendingWrite new];
     BOOL detectOpaque = self.detectsOpaqueImages;
-    __weak typeof(self) _self = self;
-    dispatch_async(_queue, ^{ // the turn
-        __strong typeof(_self) self = _self;
-        if (!self) { [guard endWriteForKey:key]; HJComplete(completion, nil, NO); return; }
-        self->_encodingImages[key] = token;
+    [self _enqueueWrite:^(uint64_t sequence) { // the turn
+        write->sequence = sequence;
+        [self _addPendingWrite:write forKey:key type:HJResourceTypeImage];
         _HJImageCodecAsync(^{
             NSData *data = _HJImageCodecEncode(image, detectOpaque);
             dispatch_async(self->_queue, ^{
                 // YES unless the write ran and failed, or the image cannot be encoded: a write skipped because a
                 // later change of the key replaced it is not a failure
                 BOOL ok = data.length > 0;
-                if (self->_encodingImages[key] == token) {
-                    [self->_encodingImages removeObjectForKey:key];
+                if ([self _isPendingWrite:write forKey:key type:HJResourceTypeImage]) {
                     if (data.length > 0) {
                         NSString *ext = nil;
                         HJSniff(HJHeaderOfData(data), &ext);
@@ -642,92 +784,103 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
                         // not `_storeValue:`: the memory cache already holds this very image
                         ok = [disk _setValue:data filename:HJResourceFileName(key, ext) extendedData:nil forKey:key];
                     }
+                    [self _endPendingWrite:write stored:ok forKey:key type:HJResourceTypeImage];
                 }
+                [self _endImageInMemory:sequence forKey:key];
                 [guard endWriteForKey:key];
                 HJComplete(completion, HJResourceTypeImage, ok);
             });
         });
-    });
+    } image:image cost:cost forKey:key];
+}
+
+- (void)_requestImageDataForAsset:(PHAsset *)asset handler:(void (^)(NSData *, NSString *))handler {
+    PHImageRequestOptions *options = [PHImageRequestOptions new];
+    options.networkAccessAllowed = YES;
+    options.version = PHImageRequestOptionsVersionCurrent;
+    [[PHImageManager defaultManager] requestImageDataAndOrientationForAsset:asset options:options
+        resultHandler:^(NSData *data, NSString *uti, CGImagePropertyOrientation orientation, NSDictionary *info) {
+        handler(data, uti);
+    }];
 }
 
 - (void)setAsset:(PHAsset *)asset forKey:(NSString *)key extendedData:(NSData *)extendedData
       completion:(void (^)(HJResourceType, BOOL))completion {
     if (!key || !asset) { HJComplete(completion, nil, NO); return; }
-    __weak typeof(self) _self = self;
-    if (asset.mediaType == PHAssetMediaTypeImage) {
-        PHImageRequestOptions *options = [PHImageRequestOptions new];
-        options.networkAccessAllowed = YES;
-        options.version = PHImageRequestOptionsVersionCurrent;
-        void (^handler)(NSData *, NSString *) = ^(NSData *data, NSString *uti) {
-            __strong typeof(_self) self = _self;
-            if (!self || data.length == 0) { HJComplete(completion, nil, NO); return; }
-            dispatch_async(self->_queue, ^{
-                NSString *ext = nil;
-                HJSniff(HJHeaderOfData(data), &ext);
-                if (!ext) ext = HJExtensionForUTI(uti);
-                BOOL ok = [self _storeValue:data filePath:nil moveFile:NO forKey:key type:HJResourceTypeImage ext:ext extendedData:extendedData];
-                HJComplete(completion, HJResourceTypeImage, ok);
-            });
-        };
-        if (@available(iOS 13, *)) {
-            [[PHImageManager defaultManager] requestImageDataAndOrientationForAsset:asset options:options
-                resultHandler:^(NSData *data, NSString *uti, CGImagePropertyOrientation orientation, NSDictionary *info) {
-                handler(data, uti);
-            }];
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            [[PHImageManager defaultManager] requestImageDataForAsset:asset options:options
-                resultHandler:^(NSData *data, NSString *uti, UIImageOrientation orientation, NSDictionary *info) {
-                handler(data, uti);
-            }];
-#pragma clang diagnostic pop
-        }
+    PHAssetMediaType mediaType = asset.mediaType;
+    if (mediaType != PHAssetMediaTypeImage && mediaType != PHAssetMediaTypeVideo) {
+        HJComplete(completion, nil, NO);
         return;
     }
-    if (asset.mediaType == PHAssetMediaTypeVideo) {
-        [self _exportVideo:asset handler:^(NSString *exportedPath, NSString *exportedExt, BOOL temporary, NSURL *originalURL) {
-            __strong typeof(_self) self = _self;
-            if (!self) {
-                if (exportedPath && temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL];
-                HJComplete(completion, nil, NO);
-                return;
-            }
+
+    key = [key copy];
+    extendedData = [extendedData copy];
+    HJResourceType type = mediaType == PHAssetMediaTypeImage ? HJResourceTypeImage : HJResourceTypeVideo;
+    _HJPendingWrite *write = [_HJPendingWrite new];
+    // the cache stays alive until Photos has delivered and the resource is stored
+    [self _enqueueWrite:^(uint64_t sequence) {
+        write->sequence = sequence;
+        [self _addPendingWrite:write forKey:key type:type];
+    } image:nil cost:0 forKey:key];
+
+    if (mediaType == PHAssetMediaTypeImage) {
+        [self _requestImageDataForAsset:asset handler:^(NSData *data, NSString *uti) {
             dispatch_async(self->_queue, ^{
-                BOOL ok = NO;
-                if (exportedPath) {
-                    // the extension of the file's container (mp4, mov...), not a fixed one
-                    ok = [self _storeValue:nil filePath:exportedPath moveFile:temporary forKey:key type:HJResourceTypeVideo ext:exportedExt extendedData:extendedData];
-                    if (temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL]; // when it could not be moved
-                } else if (originalURL) {
-                    ok = [self _storeValue:nil filePath:originalURL.path moveFile:NO forKey:key type:HJResourceTypeVideo
-                                       ext:originalURL.pathExtension extendedData:extendedData];
+                BOOL current = [self _isPendingWrite:write forKey:key type:type];
+                BOOL ok = data.length > 0;
+                if (current && ok) {
+                    NSString *ext = nil;
+                    HJSniff(HJHeaderOfData(data), &ext);
+                    if (!ext) ext = HJExtensionForUTI(uti);
+                    ok = [self _storeValue:data filePath:nil moveFile:NO forKey:key type:type ext:ext extendedData:extendedData sequence:write->sequence];
                 }
-                HJComplete(completion, HJResourceTypeVideo, ok);
+                if (current) [self _endPendingWrite:write stored:ok forKey:key type:type];
+                HJComplete(completion, type, ok);
             });
         }];
-        return;
+    } else {
+        [self _exportVideo:asset handler:^(NSString *exportedPath, NSString *exportedExt, BOOL temporary, NSURL *originalURL) {
+            dispatch_async(self->_queue, ^{
+                BOOL current = [self _isPendingWrite:write forKey:key type:type];
+                NSString *path = exportedPath ?: originalURL.path;
+                BOOL ok = path.length > 0;
+                if (current && ok) {
+                    NSString *ext = exportedPath ? exportedExt : originalURL.pathExtension;
+                    ok = [self _storeValue:nil filePath:path moveFile:temporary forKey:key type:type ext:ext extendedData:extendedData sequence:write->sequence];
+                }
+                if (current) [self _endPendingWrite:write stored:ok forKey:key type:type];
+                if (exportedPath && temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL];
+                HJComplete(completion, type, ok);
+            });
+        }];
     }
-    HJComplete(completion, nil, NO);
 }
 
-/// Runs on `_queue`. Exactly one of `value`, `filePath`.
+/// Runs on `_queue`, for a write that runs in its turn: those asked for before it are done.
+- (BOOL)_storeNow:(NSData *)value filePath:(NSString *)filePath forKey:(NSString *)key type:(HJResourceType)type
+              ext:(NSString *)ext extendedData:(NSData *)extendedData sequence:(uint64_t)sequence {
+    BOOL ok = [self _storeValue:value filePath:filePath moveFile:NO forKey:key type:type ext:ext extendedData:extendedData sequence:sequence];
+    if (ok) [self _cancelPendingWritesForKey:key type:type];
+    return ok;
+}
+
+/// Runs on `_queue`. Exactly one of `value`, `filePath`. `sequence`: see "Order of the calls". The caller ends the
+/// pending write this stores, if it is one.
 - (BOOL)_storeValue:(NSData *)value filePath:(NSString *)filePath moveFile:(BOOL)moveFile forKey:(NSString *)key
-               type:(HJResourceType)type ext:(NSString *)ext extendedData:(NSData *)extendedData {
+               type:(HJResourceType)type ext:(NSString *)ext extendedData:(NSData *)extendedData sequence:(uint64_t)sequence {
     if (!type) return NO;
     HJDiskCache *disk = [self _diskForType:type create:YES];
     if (!disk) return NO;
     BOOL isImage = [type isEqualToString:HJResourceTypeImage];
-    if (isImage) {
-        [self _invalidateEncodingImageForKey:key]; // an earlier setImage: still encoding does not land after this
-        // an image read overlapping the write does not put the previous image back in memory
-        [_fillGuard beginWriteForKey:key];
-        [_imageMemoryCache removeObjectForKey:key];
-    }
+    // an image read overlapping the write does not put the previous image back in memory
+    if (isImage) [_fillGuard beginWriteForKey:key];
     NSString *filename = HJResourceFileName(key, ext);
     BOOL ok = value ? [disk _setValue:value filename:filename extendedData:extendedData forKey:key]
                     : [disk _setFileAtPath:filePath moveFile:moveFile filename:filename extendedData:extendedData forKey:key];
-    if (isImage) [_fillGuard endWriteForKey:key];
+    if (isImage) {
+        if (ok) [self _removeImageInMemoryBefore:sequence forKey:key];
+        [_fillGuard endWriteForKey:key];
+    }
     return ok;
 }
 
@@ -776,17 +929,19 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
     NSData *data = [[self _diskForType:HJResourceTypeImage create:NO] _itemForKey:key].value;
     image = _HJImageCodecDecode(data, self.maxPixelSize);
     if (image && valid) {
-        [_fillGuard fillObject:image forKey:key cost:_HJImageCodecCost(image) snapshot:snapshot inMemoryCache:_imageMemoryCache];
+        [_fillGuard fillObject:image forKey:key cost:_HJImageCodecCost(image) snapshot:snapshot];
     }
     return image;
 }
 
 - (void)imageForKey:(NSString *)key completion:(void (^)(UIImage *))completion {
+    key = [key copy];
     if (!completion) return;
     if (!key) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
         return;
     }
+    [self _closeRegistration];
     [_readCoalescer readKey:key variant:0 guard:_fillGuard read:^UIImage *{
         return [self imageForKey:key];
     } completion:completion];
@@ -817,47 +972,46 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
 
 - (BOOL)moveKey:(NSString *)key fromType:(HJResourceType)fromType toType:(HJResourceType)toType {
     if (!key || !fromType || !toType || [fromType isEqualToString:toType] || ![self _hasType:toType]) return NO;
+    [self _closeRegistration];
     __block BOOL ok = NO;
     [self _sync:^{
         HJDiskCache *from = [self _diskForType:fromType create:NO];
         if (![from containsObjectForKey:key]) return;
-        NSData *extendedData = [from _extendedDataForKey:key];
-        NSString *path = [from _dataFilePathForKey:key];
-        if (path) {
-            // a copy (clone) of the file: the source entry still owns it until it is removed below
-            ok = [self _storeValue:nil filePath:path moveFile:NO forKey:key type:toType ext:path.pathExtension extendedData:extendedData];
-        } else {
-            NSData *value = [from _itemForKey:key].value;
-            NSString *ext = nil;
-            HJSniff(HJHeaderOfData(value), &ext);
-            if (value.length) ok = [self _storeValue:value filePath:nil moveFile:NO forKey:key type:toType ext:ext extendedData:extendedData];
-        }
+        if ([self _diskForType:toType create:YES] == from) return; // one storage: removing the source would remove the copy
+        uint64_t sequence = self->_turn + 1;
+        BOOL fromImage = [fromType isEqualToString:HJResourceTypeImage];
+        if (fromImage) [self->_fillGuard beginWriteForKey:key];
+        // The source is removed only if it is still the version that was copied: `diskCacheForType:` can write it outside
+        // of `_queue`. NO when it is not, or the removal failed: both are kept, nothing is lost.
+        ok = [from _takeItemForKey:key copy:^BOOL(HJKVStorageItem *item, NSString *path) {
+            NSString *ext = path ? item.filename.pathExtension : nil;
+            if (!path) HJSniff(HJHeaderOfData(item.value), &ext);
+            // the file is a copy (clone) of its own: it is moved into the bucket
+            BOOL stored = [self _storeValue:path ? nil : item.value filePath:path moveFile:YES forKey:key type:toType ext:ext
+                               extendedData:item.extendedData sequence:sequence];
+            if (stored) [self _cancelPendingWritesForKey:key type:toType];
+            return stored;
+        }];
         if (ok) {
-            BOOL fromImage = [fromType isEqualToString:HJResourceTypeImage];
-            if (fromImage) {
-                [self _invalidateEncodingImageForKey:key];
-                [self->_fillGuard beginWriteForKey:key];
-            }
-            [from removeObjectForKey:key];
-            if (fromImage) {
-                [self->_imageMemoryCache removeObjectForKey:key];
-                [self->_fillGuard endWriteForKey:key];
-            }
+            [self _cancelPendingWritesForKey:key type:fromType];
+            if (fromImage) [self _removeImageInMemoryBefore:sequence forKey:key];
         }
+        if (fromImage) [self->_fillGuard endWriteForKey:key];
     }];
     return ok;
 }
 
 - (void)removeResourceForKey:(NSString *)key type:(HJResourceType)type {
     if (!key) return;
+    [self _closeRegistration];
     NSArray *types = type ? @[type] : [self _allTypes];
     [self _sync:^{
         for (HJResourceType t in types) {
+            [self _cancelPendingWritesForKey:key type:t];
             BOOL image = [t isEqualToString:HJResourceTypeImage];
             if (image) {
-                [self _invalidateEncodingImageForKey:key];
                 [self->_fillGuard beginWriteForKey:key];
-                [self->_imageMemoryCache removeObjectForKey:key];
+                [self _removeImageInMemoryBefore:self->_turn + 1 forKey:key];
             }
             [[self _diskForType:t create:NO] removeObjectForKey:key];
             if (image) [self->_fillGuard endWriteForKey:key];
@@ -866,14 +1020,15 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
 }
 
 - (void)removeAllResourcesOfType:(HJResourceType)type {
+    [self _closeRegistration];
     NSArray *types = type ? @[type] : [self _allTypes];
     [self _sync:^{
         for (HJResourceType t in types) {
+            [self _cancelPendingWritesForKey:nil type:t];
             BOOL image = [t isEqualToString:HJResourceTypeImage];
             if (image) {
-                [self _invalidateEncodingImageForKey:nil];
                 [self->_fillGuard beginWriteAll];
-                [self->_imageMemoryCache removeAllObjects];
+                [self _removeAllImagesInMemory];
             }
             [[self _diskForType:t create:NO] removeAllObjects];
             if (image) [self->_fillGuard endWriteAll];

@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The demo project is in the format of Xcode 27 (project.xcproj). Its extensions are only compiled: the App Group and
+  # the suspension need a signed app on a device (Scripts/test-on-device.sh).
+  test:
+    name: Unit tests (${{ matrix.name }})
+    runs-on: xcode-27
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain
+            tsan: "NO"
+          - name: Thread Sanitizer
+            tsan: "YES"
+    steps:
+      - uses: actions/checkout@v4
+      # The names of the devices change with the image: any iPhone of the newest iOS.
+      - name: Choose a simulator
+        run: |
+          UDID=$(xcrun simctl list devices available --json | python3 -c '
+          import json, re, sys
+          found = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              version = re.search(r"SimRuntime\.iOS-([0-9-]+)$", runtime)
+              if not version: continue
+              found += [([int(n) for n in version.group(1).split("-")], d["udid"], d["name"]) for d in devices if d["name"].startswith("iPhone")]
+          if not found: sys.exit("no iPhone simulator")
+          best = max(found)
+          print(best[2], best[0], file=sys.stderr)
+          print(best[1])')
+          echo "DESTINATION=id=$UDID" >> "$GITHUB_ENV"
+      - name: Test
+        working-directory: Example-Swift
+        run: |
+          set -o pipefail
+          xcodebuild test -project HJCacheDemo.xcodeproj -scheme HJCacheDemo \
+            -destination "$DESTINATION" -only-testing:HJCacheDemoTests \
+            -enableThreadSanitizer ${{ matrix.tsan }} -resultBundlePath "$RUNNER_TEMP/tests.xcresult" \
+            | tee "$RUNNER_TEMP/test.log" | grep -E "error:|warning:|failed|Executed|\*\* TEST"
+      - name: No data race
+        if: matrix.tsan == 'YES'
+        run: "! grep -a 'WARNING: ThreadSanitizer' $RUNNER_TEMP/test.log"
+      # A run that found no tests is green too.
+      - name: Every test class has run
+        run: |
+          for file in Example-Swift/HJCacheDemoTests/*Tests.m; do
+            class=$(basename "$file" .m)
+            grep -aqE "Test Case '-\[([A-Za-z0-9_]+\.)?$class [A-Za-z0-9_]+\]' passed" "$RUNNER_TEMP/test.log" || { echo "$class has not run"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: tests-${{ matrix.tsan }}
+          path: |
+            ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/tests.xcresult
+
+  sdwebimage:
+    name: Oldest SDWebImage
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the bridge with the lowest version Package.swift allows
+        run: |
+          set -o pipefail
+          sed -i '' -E 's/from: "([0-9.]+)"/.exact("\1")/' Package.swift
+          grep -F '.exact(' Package.swift
+          rm -f Package.resolved
+          xcodebuild build -scheme HJCacheSDBridge -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" | grep -E "error:|\*\* BUILD"
+
+  pods:
+    name: CocoaPods
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CocoaPods if missing
+        run: command -v pod || gem install cocoapods
+      - name: Lint Core and Default
+        run: |
+          pod lib lint HJCache.podspec --subspec=Core
+          pod lib lint HJCache.podspec --subspec=Default
+      # Not linted: SDWebImage declares iOS 9, which Xcode 27 refuses, and lint cannot raise it. The Podfile of the
+      # example does, so SDBridge is compiled there.
+      - name: Build the example with all subspecs
+        working-directory: Example
+        run: |
+          set -o pipefail
+          pod install
+          xcodebuild build -workspace HJCacheDemo.xcworkspace -scheme HJCacheDemo \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO | grep -E "error:|warning: .*HJCache/|\*\* BUILD"

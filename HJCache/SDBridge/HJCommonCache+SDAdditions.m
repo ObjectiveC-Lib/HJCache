@@ -12,7 +12,9 @@
 #import <os/lock.h>
 
 @interface HJDiskCache ()
-- (BOOL)_setValue:(NSData *)value filename:(nullable NSString *)filename extendedData:(nullable NSData *)extendedData forKey:(NSString *)key;
+- (nullable NSString *)_customFilenameForKey:(NSString *)key size:(unsigned long long)size;
+- (BOOL)_storeArchivedValue:(NSData *)value extendedData:(nullable NSData *)extendedData
+                     forKey:(NSString *)key filename:(nullable NSString *)filename;
 - (void)_readAsync:(dispatch_block_t)block;
 - (void)_readSync:(dispatch_block_t)block;
 - (void)_writeAsync:(dispatch_block_t)block;
@@ -28,10 +30,14 @@
 - (BOOL)_readSnapshotForKey:(NSString *)key generation:(uint64_t *)generation;
 - (void)_cacheObject:(id)object forKey:(NSString *)key cost:(NSUInteger)cost snapshot:(uint64_t)generation replace:(BOOL)replace;
 /// Ordered writes (sequence number per key, removeAll epoch), shared with HJCommonCache's own writes.
-- (id)_beginWriteTokenForKey:(NSString *)key memoryChange:(nullable void (^)(void))memoryChange;
-- (void)_finishWriteToken:(id)token diskChange:(nullable void (^)(void))diskChange;
-- (void)_beginRemoveAllQueued:(BOOL)queued clearMemory:(BOOL)clearMemory;
-- (void)_finishQueuedRemoveAllWithDiskChange:(void (^)(void))change;
+- (id)_beginWriteTokenForKey:(NSString *)key
+                memoryObject:(nullable id)object
+                        cost:(NSUInteger)cost
+                updateMemory:(BOOL)updateMemory;
+- (void)_finishWriteToken:(id)token diskChange:(nullable BOOL (^)(void))diskChange;
+- (void)_removeMemoryReplacedByToken:(id)token;
+- (void)_removeAllQueued:(BOOL)queued clearMemory:(BOOL)clearMemory
+              diskChange:(dispatch_block_t)change completion:(nullable dispatch_block_t)completion;
 @end
 
 /// Implemented in HJDiskCache+SDAdditions.m, not public.
@@ -125,16 +131,16 @@ static void SDHJPluginCallOnMain(SDWebImageNoParamsBlock block) {
 
 static const void *const SDHJPluginWriteQueueKey = &SDHJPluginWriteQueueKey;
 
+/// Set while a store's `prepare` runs (SDWebImage's coders, which may call back into the cache): a sync query from
+/// there must not wait for writeQueue, which may be waiting for this very encoding.
+static _Thread_local BOOL SDHJPluginInEncoding = NO;
+
 /// Encodings of stores, shared by every HJCommonCache: bounded, so a burst of stores does not start a thread per
 /// image (memory of the bitmaps and the encoded data at once). NSOperationQueue blocks no thread while full.
 /// Half of the cores, user initiated (iPhone 17 Pro, 10 stores of 512px images to encode, 40 queries of other keys
 /// at the same time): one at a time 177ms for the stores, query p50 2.7ms; every core 61ms but queries 30ms (the
 /// encodings took the CPU from the queries' decoding); every core at utility 135ms / 3.0ms, and a sync query on the
 /// main thread could wait for an encoding at a low QoS; half the cores 87ms / 3.8ms.
-/// Set while a store's `prepare` runs (SDWebImage's coders, which may call back into the cache): a sync query from
-/// there must not wait for writeQueue, which may be waiting for this very encoding.
-static _Thread_local BOOL SDHJPluginInEncoding = NO;
-
 static NSOperationQueue *SDHJPluginEncodeQueue(void) {
     static NSOperationQueue *queue;
     static dispatch_once_t once;
@@ -205,19 +211,21 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
 
 /// Queues an ordered write of `key` taken with `_beginWriteTokenForKey:`. `prepare` (encoding) starts at once on the
 /// encode queue, in parallel with the other writes' and without holding up queries; on `writeQueue`, in the order
-/// of the calls, the write waits for it, then `change` changes the disk as a barrier on the disk cache's queue
-/// (skipped if a later write of the key or a clear was asked for). Then `completion` is called on the main queue.
+/// of the calls, the write waits for it, then applies the disk change as a barrier on the disk cache's queue
+/// (skipped if a later write of the key succeeded or a clear was requested). Then `completion` is called on the main queue.
+/// `dropMemory`: once stored, the entry that was in memory when the write was asked for goes.
 - (void)sd_writeToken:(id)token
                forKey:(NSString *)key
-              prepare:(nullable id (^)(void))prepare
-               change:(void (^)(id prepared))change
+           dropMemory:(BOOL)dropMemory
+              prepare:(nullable NSArray<NSData *> * (^)(void))prepare
            completion:(SDWebImageNoParamsBlock)completion {
     SDHJPluginIOState *state = [self sd_ioState];
     HJDiskCache *diskCache = self.diskCache;
     [state setPending:YES key:key];
     // the result of `prepare`, written by the encode queue before it leaves the group, read after the wait
-    __block id prepared = nil;
+    __block NSArray<NSData *> *prepared = nil;
     dispatch_group_t encoded = nil;
+    BOOL removing = prepare == nil;
     if (prepare) {
         encoded = dispatch_group_create();
         dispatch_group_enter(encoded);
@@ -236,7 +244,16 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
         // queued before this block returns: a query that went behind it on writeQueue reads after the change
         [diskCache _writeAsync:^{
             @autoreleasepool {
-                [self _finishWriteToken:token diskChange:^{ change(prepared); }];
+                NSData *data = prepared.firstObject;
+                NSString *filename = [diskCache _customFilenameForKey:key size:data.length];
+                __block BOOL stored = NO;
+                [self _finishWriteToken:token diskChange:^BOOL{
+                    if (removing) return [diskCache storeObject:nil forKey:key];
+                    if (!data) return NO;
+                    NSData *extendedData = prepared.count > 1 ? prepared[1] : nil;
+                    return stored = [diskCache _storeArchivedValue:data extendedData:extendedData forKey:key filename:filename];
+                }];
+                if (stored && dropMemory) [self _removeMemoryReplacedByToken:token];
             }
             // after the change: a query that no longer sees the key as pending reads the new state
             [state setPending:NO key:key];
@@ -288,6 +305,7 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
                                     context:(SDWebImageContext *)context
                                   cacheType:(SDImageCacheType)queryCacheType
                                  completion:(SDImageCacheQueryCompletionBlock)doneBlock {
+    key = [key copy];
     if (!key) {
         if (doneBlock) {
             doneBlock(nil, nil, SDImageCacheTypeNone);
@@ -365,7 +383,7 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
         }
         // decode image data only if in-memory cache missed
         UIImage *diskImage = SDImageCacheDecodeImageData(diskData, key, options, context);
-        if (diskImage && extendedData) {
+        if (diskImage && extendedData.length) {
             diskImage.sd_extendedObject = SDHJPluginUnarchiveExtendedObject(extendedData);
         }
         if (shouldCacheToMemory && diskImage && snapshotValid) {
@@ -418,6 +436,7 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
 
 
 - (void)storeImage:(UIImage *)image imageData:(NSData *)imageData forKey:(NSString *)key cacheType:(SDImageCacheType)cacheType completion:(SDWebImageNoParamsBlock)completionBlock {
+    key = [key copy];
     if (!key || (cacheType != SDImageCacheTypeMemory && cacheType != SDImageCacheTypeDisk && cacheType != SDImageCacheTypeAll)) {
         if (completionBlock) {
             completionBlock();
@@ -425,38 +444,34 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
         return;
     }
     HJMemoryCache *memoryCache = self.memoryCache;
-    void (^memoryChange)(void) = nil;
-    if (image && (cacheType == SDImageCacheTypeMemory || cacheType == SDImageCacheTypeAll)) {
-        NSUInteger cost = image.sd_memoryCost; // computed outside of the stripe lock
-        memoryChange = ^{ [memoryCache setObject:image forKey:key cost:cost]; };
-    }
+    BOOL updateMemory = image && cacheType != SDImageCacheTypeDisk;
+    NSUInteger cost = updateMemory ? image.sd_memoryCost : 0;
     if (cacheType == SDImageCacheTypeMemory) {
         // memory only: not an ordered disk write (it must not cancel a store of the disk still on its way)
         [self _beginWriteForKey:key];
-        if (memoryChange) memoryChange();
+        if (updateMemory) [memoryCache setObject:image forKey:key cost:cost];
         [self _endWriteForKey:key];
         if (completionBlock) {
             completionBlock();
         }
         return;
     }
+    imageData = [imageData copy]; // used later, on the encode queue
+    // archived now: the object, or what it holds, may be another by the time the image is encoded
+    NSData *extendedData = image ? SDHJPluginArchiveExtendedObject(image.sd_extendedObject) : nil;
     // the turn is taken now (memory changed in it), the disk is changed once encoded
-    id token = [self _beginWriteTokenForKey:key memoryChange:memoryChange];
-    [self sd_writeToken:token forKey:key prepare:^id {
-        // encoded (when there is no data) and archived before the barrier: queries go on meanwhile
+    id token = [self _beginWriteTokenForKey:key memoryObject:image cost:cost updateMemory:updateMemory];
+    // data alone: there is no image to put in memory, but the one there is of the data that this replaces
+    [self sd_writeToken:token forKey:key dropMemory:!image && cacheType == SDImageCacheTypeAll prepare:^NSArray<NSData *> *{
+        // encoded (when there is no data) before the barrier: queries go on meanwhile
         NSData *data = SDHJPluginCacheDataWithImageData(image, imageData);
         if (!data) return nil; // SDImageCache does not remove the entry if `data` is nil
-        NSData *extendedData = image ? SDHJPluginArchiveExtendedObject(image.sd_extendedObject) : nil;
         return extendedData ? @[data, extendedData] : @[data];
-    } change:^(NSArray<NSData *> *prepared) {
-        // the image data is stored as is (no archive), with its extended data, in one write
-        if (prepared.count > 0) {
-            [self.diskCache _setValue:prepared[0] filename:nil extendedData:(prepared.count > 1 ? prepared[1] : nil) forKey:key];
-        }
     } completion:completionBlock];
 }
 
 - (void)removeImageForKey:(NSString *)key cacheType:(SDImageCacheType)cacheType completion:(SDWebImageNoParamsBlock)completionBlock {
+    key = [key copy];
     if (!key || (cacheType != SDImageCacheTypeMemory && cacheType != SDImageCacheTypeDisk && cacheType != SDImageCacheTypeAll)) {
         if (completionBlock) {
             completionBlock();
@@ -473,15 +488,12 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
         }
         return;
     }
-    id token = [self _beginWriteTokenForKey:key memoryChange:(cacheType == SDImageCacheTypeAll ? ^{
-        [memoryCache removeObjectForKey:key];
-    } : nil)];
-    [self sd_writeToken:token forKey:key prepare:nil change:^(id prepared) {
-        [self.diskCache removeObjectForKey:key];
-    } completion:completionBlock];
+    id token = [self _beginWriteTokenForKey:key memoryObject:nil cost:0 updateMemory:cacheType == SDImageCacheTypeAll];
+    [self sd_writeToken:token forKey:key dropMemory:NO prepare:nil completion:completionBlock];
 }
 
 - (void)containsImageForKey:(NSString *)key cacheType:(SDImageCacheType)cacheType completion:(SDImageCacheContainsCompletionBlock)completionBlock {
+    key = [key copy];
     if (!key || (cacheType != SDImageCacheTypeMemory && cacheType != SDImageCacheTypeDisk && cacheType != SDImageCacheTypeAll)) {
         if (completionBlock) {
             completionBlock(SDImageCacheTypeNone);
@@ -526,9 +538,9 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
     SDHJPluginIOState *state = [self sd_ioState];
     HJDiskCache *diskCache = self.diskCache;
     [state setPending:YES key:nil];
-    [self _beginRemoveAllQueued:YES clearMemory:(cacheType == SDImageCacheTypeAll)];
-    [diskCache _writeAsync:^{
-        [self _finishQueuedRemoveAllWithDiskChange:^{ [diskCache removeAllObjects]; }];
+    [self _removeAllQueued:YES clearMemory:(cacheType == SDImageCacheTypeAll) diskChange:^{
+        [diskCache removeAllObjects];
+    } completion:^{
         [state setPending:NO key:nil];
         SDHJPluginCallOnMain(completionBlock);
     }];

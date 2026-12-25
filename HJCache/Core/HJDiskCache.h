@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import "HJKVStorage.h"
+#import "HJCacheObservation.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -17,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nullable, copy) NSString *name;
 @property (readonly) NSString *path;
 @property (readonly) NSUInteger inlineThreshold;
+/// See initWithPath:storageType:inlineThreshold:multiProcess:.
+@property (readonly) BOOL multiProcess;
 @property (nullable, copy) NSData *(^customArchiveBlock)(id object);
 @property (nullable, copy) id (^customUnarchiveBlock)(NSData *data);
 @property (nullable, copy) NSString *(^customFileNameBlock)(NSString *key);
@@ -30,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property NSUInteger costLimit;
 @property NSTimeInterval ageLimit;
 @property NSUInteger freeDiskSpaceLimit;
+/// Seconds between two rounds of the auto trim (default 60). 0, a negative value, NaN or infinity turns it off: ageLimit
+/// and freeDiskSpaceLimit are then not applied unless you trim yourself. A value below 0.01 counts as 0.01. A new value
+/// takes effect at once.
 @property NSTimeInterval autoTrimInterval;
 @property BOOL errorLogsEnabled;
 /// What a write survives after a power loss (HJKVStorageDurability; the default is the fastest). Every level
@@ -40,6 +46,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)init UNAVAILABLE_ATTRIBUTE;
 + (instancetype)new UNAVAILABLE_ATTRIBUTE;
+/// One process per directory: an app and its extensions must not open the same one (an App Group container), unless all
+/// of them use initWithPath:storageType:inlineThreshold:multiProcess: with YES.
 - (nullable instancetype)initWithPath:(NSString *)path;
 /// threshold 0: HJKVStorageTypeFile, NSUIntegerMax: HJKVStorageTypeSQLite, otherwise HJKVStorageTypeMixed
 /// (values larger than the threshold are files, the others are stored in the database).
@@ -51,8 +59,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithPath:(NSString *)path
                           storageType:(HJKVStorageType)type
                       inlineThreshold:(NSUInteger)threshold NS_DESIGNATED_INITIALIZER;
+/// `multiProcess` YES: an app and its extensions can use the directory at the same time; see HJKVStorage's
+/// initWithPath:type:multiProcess: for what that needs. nil when a cache of this path is already open without it.
+- (nullable instancetype)initWithPath:(NSString *)path
+                          storageType:(HJKVStorageType)type
+                      inlineThreshold:(NSUInteger)threshold
+                         multiProcess:(BOOL)multiProcess NS_DESIGNATED_INITIALIZER;
 
 #pragma mark - Access Methods
+
+/// Enqueued client operations retain the cache through their callbacks.
 
 - (BOOL)containsObjectForKey:(NSString *)key;
 - (void)containsObjectForKey:(NSString *)key withBlock:(void(^)(NSString *key, BOOL contains))block;
@@ -61,6 +77,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)objectForKey:(NSString *)key withBlock:(void(^)(NSString *key, id<NSCoding> _Nullable object))block;
 
 - (void)setObject:(nullable id<NSCoding>)object forKey:(NSString *)key;
+/// Async writes snapshot associated extended data at submission. Keep the object stable until completion.
 - (void)setObject:(nullable id<NSCoding>)object forKey:(NSString *)key withBlock:(nullable void(^)(void))block;
 /// Like setObject:forKey:, and tells whether the value could be written: NO when it cannot be archived or the
 /// write failed (disk full, no permission, I/O error, storage not opened yet: see HJKVStorage "Opening").
@@ -86,6 +103,19 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSInteger)totalCost;
 - (void)totalCostWithBlock:(void(^)(NSInteger totalCost))block;
 
+#pragma mark - Changes by other processes
+
+/// Calls `handler` on the main queue after another process has stored or removed `keys` (also by a limit, or with
+/// removeAllObjects), with those of them that changed. Reads that start then find the new value, in the memory cache of
+/// an HJCommonCache or HJImageCache on this disk cache too. Lasts until the returned object is invalidated or released.
+/// nil unless `multiProcess`, and with no keys.
+/// - Changes made by this process are not reported.
+/// - Observe first, then read what is there now: so no change is missed.
+/// - Several changes of a key can be one call. Rarely (another key with the same hash) there is one without a change.
+/// - A suspended process hears of changes when it runs again; they are also looked for when the app enters the foreground.
+- (nullable HJCacheObservation *)observeKeys:(NSArray<NSString *> *)keys
+                               changeHandler:(void(NS_SWIFT_UI_ACTOR ^)(NSArray<NSString *> *changedKeys))handler;
+
 #pragma mark - Trim
 
 - (void)trimToCount:(NSUInteger)count;
@@ -99,6 +129,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 #pragma mark - Extended Data
 
+/// Read the value and metadata from one entry without touching object associations. A miss clears *data.
+- (nullable id<NSCoding>)objectForKey:(NSString *)key extendedData:(NSData * _Nullable * _Nonnull)data;
+/// Write metadata with this entry only, ignoring any association on the object. A nil object removes the entry.
+- (BOOL)storeObject:(nullable id<NSCoding>)object forKey:(NSString *)key extendedData:(nullable NSData *)data;
+
+/// Legacy association belongs to the object. The last ordinary disk read sets or clears it.
+/// For shared instances (including tagged numbers) use the explicit per-key methods above.
 + (nullable NSData *)getExtendedDataFromObject:(id)object;
 + (void)setExtendedData:(nullable NSData *)extendedData toObject:(id)object;
 

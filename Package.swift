@@ -17,7 +17,7 @@ import PackageDescription
 let package = Package(
     name: "HJCache",
     platforms: [
-        .iOS(.v11)
+        .iOS(.v15)
     ],
     products: [
         .library(name: "HJCache", targets: ["HJCache"]),
@@ -25,13 +25,14 @@ let package = Package(
         .library(name: "HJCacheSDBridge", targets: ["HJCacheSDBridge"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/SDWebImage/SDWebImage.git", from: "5.1.0"),
+        .package(url: "https://github.com/SDWebImage/SDWebImage.git", from: "5.4.0"),
     ],
     targets: [
         // Core
         .target(
             name: "HJCache",
             path: "HJCache/Core",
+            resources: [.copy("PrivacyInfo.xcprivacy")],
             publicHeadersPath: ".",
             // private headers (e.g. HJMemoryCache+Private.h): outside the public headers, found by file name
             cSettings: [.headerSearchPath("../PrivateHeaders")],
@@ -46,13 +47,14 @@ let package = Package(
             name: "HJCacheDefault",
             dependencies: ["HJCache"],
             path: "HJCache/Default",
+            resources: [.copy("PrivacyInfo.xcprivacy")],
             publicHeadersPath: ".",
             linkerSettings: [
                 .linkedFramework("UIKit"),
                 .linkedFramework("Photos"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("ImageIO"),
-                .linkedFramework("MobileCoreServices"),
+                .linkedFramework("UniformTypeIdentifiers"),
             ]
         ),
         // SDWebImage bridge

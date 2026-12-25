@@ -13,10 +13,14 @@ NS_ASSUME_NONNULL_BEGIN
  Storage layout of `path`:
    manifest.sqlite   index of all items (key, filename, size, times, extended data) and the values stored inline
    data/             one file per value stored as a file
-   trash/, tmp/      files being deleted in the background / being written
+   trash/, tmp/      larger files being deleted in the background / files being written
  The system SQLite (/usr/lib/libsqlite3.dylib) is loaded at runtime with dlopen: HJCache does not link
  -lsqlite3, so it never changes how the app's own SQLite (SQLCipher, WCDB, ...) is bound. If it cannot be
  loaded, init returns nil.
+
+ `path` must be a directory of its own: what is in data/, trash/ and tmp/ there is deleted sooner or later. When data/
+ has files that are not known to be of a storage (no index, no version file, and not marked as its own), nothing is
+ removed and the storage is not used: reads miss, writes and removeAllItems fail.
  */
 typedef NS_ENUM(NSUInteger, HJKVStorageType) {
     /// Every value is a file in `data/`; a filename is required.
@@ -62,6 +66,8 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 
 @property (nonatomic, readonly) NSString *path;
 @property (nonatomic, readonly) HJKVStorageType type;
+/// Whether other processes may use the directory too (see initWithPath:type:multiProcess:).
+@property (nonatomic, readonly) BOOL multiProcess;
 @property (nonatomic) BOOL errorLogsEnabled;
 /// HJKVStorageDurabilityDefault unless set. Applies to the writes that start after it is set.
 @property (atomic) HJKVStorageDurability durability;
@@ -71,26 +77,46 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 - (instancetype)init UNAVAILABLE_ATTRIBUTE;
 + (instancetype)new UNAVAILABLE_ATTRIBUTE;
 
+/// One storage per directory at a time: two of them (also through a symlink or another spelling of the path) do not know
+/// of each other's changes and lose writes. HJDiskCache and the caches on top see to it; code that creates an HJKVStorage
+/// itself must. For one process: an app and its extensions must each use a directory of their own, or all set
+/// `multiProcess`. The system kills a process that is suspended while it holds a lock on a file in an App
+/// Group container. In such a container the storage therefore asks for time to run while it is used in the background
+/// (in an app extension: whenever it is used), and when that time runs out, uses on other threads than the main one
+/// wait up to 7 s for the suspension. This makes such a kill unlikely, not impossible.
 - (nullable instancetype)initWithPath:(NSString *)path type:(HJKVStorageType)type NS_DESIGNATED_INITIALIZER;
+
+/// `multiProcess` YES: an app and its extensions can read and write the directory (in an App Group container) at the same
+/// time. Every one of them must use this version or later and pass YES; one that passes NO there loses writes and may
+/// damage what the others store. A write, a removal or a clear holds for all of them once it returned. A change waits
+/// for one of another process, also on the main thread; a read does not, not even while a change waits on another
+/// thread, nor does releasing the storage on the main thread. Each process has its own settings: use the same limits
+/// in all. A trim does not know of the last reads (256, or more while the lock is taken) of another process.
+- (nullable instancetype)initWithPath:(NSString *)path type:(HJKVStorageType)type multiProcess:(BOOL)multiProcess NS_DESIGNATED_INITIALIZER;
 
 #pragma mark - Save Items
 
 - (BOOL)saveItem:(HJKVStorageItem *)item;
 - (BOOL)saveItemWithKey:(NSString *)key value:(NSData *)value;
+/// `filename` of a file-backed value is a single path component of up to 255 characters, without '/' or NUL. It is the
+/// preferred name: when it is taken (also by the value being overwritten), or the file system refuses its characters
+/// (U+FFFE, unassigned code points), the new file gets a unique one. The path of
+/// a value therefore changes when it is overwritten: ask getItemFilePathForKey: each time.
 - (BOOL)saveItemWithKey:(NSString *)key value:(NSData *)value
                filename:(nullable NSString *)filename extendedData:(nullable NSData *)extendedData;
 
 /// Stores the file at `path` as the value of `key`. When the value is stored as a file (it has a filename and the
 /// type is not SQLite), it is moved (`moveFile` YES) or cloned/copied (NO) into the storage without being read into
 /// memory; otherwise it is read and stored inline, and removed afterwards if `moveFile` is YES.
-/// A moved file is not put back on failure.
+/// The same filename rules apply. On failure a file that was to be moved is still at `path`, or put back there (not if
+/// something else is at `path` by then, or the process ends in between).
 - (BOOL)saveItemWithKey:(NSString *)key
              fileAtPath:(NSString *)path
                moveFile:(BOOL)moveFile
                filename:(nullable NSString *)filename
            extendedData:(nullable NSData *)extendedData;
 
-/// Replaces the extended data of an existing item (nil removes it) without reading or rewriting its value.
+/// Replaces the extended data of an existing item (nil removes it, empty data is kept as such) without reading or rewriting its value.
 /// Returns NO if there is no item for `key` (nothing is stored then) or on error.
 - (BOOL)updateItemExtendedData:(nullable NSData *)extendedData forKey:(NSString *)key;
 
@@ -100,11 +126,19 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 - (BOOL)removeItemForKeys:(NSArray<NSString *> *)keys;
 /// Sizes are in bytes and 64-bit (the total of a cache can exceed 2GB). INT64_MAX means no limit.
 - (BOOL)removeItemsLargerThanSize:(int64_t)size;
+/// The next three go by the access times. When those of recent reads cannot be written, they remove nothing (more) and
+/// return NO, rather than remove what was just read.
 - (BOOL)removeItemsEarlierThanTime:(int)time;
 - (BOOL)removeItemsToFitSize:(int64_t)maxSize;
 /// Counts stay `int` (INT_MAX means no limit): 2^31 entries cannot exist in one cache in practice.
 - (BOOL)removeItemsToFitCount:(int)maxCount;
+/// NO, with nothing removed, for a storage that a cache uses when it holds, or may hold (the database cannot be read
+/// now), the values of a cache of another format. So do the calls above when they leave nothing.
 - (BOOL)removeAllItems;
+/// Stops with `error` YES when a batch fails, or when the storage's directory is replaced meanwhile (what was not yet
+/// removed is in the old directory; nothing of the new one is removed).
+/// Processes the original entries in batches. Progress includes entries superseded by successful
+/// writes or metadata updates during the clear. Those newer versions are kept.
 - (void)removeAllItemsWithProgressBlock:(nullable void(^)(int removeCount, int totalCount))progress
                                endBlock:(nullable void(^)(BOOL error))end;
 
@@ -129,7 +163,8 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 #pragma mark - Manifest
 
 /// Merges the database's write-ahead log into the database file (e.g. when the app goes to the background).
-/// Every change is already durable without it.
+/// Every change is already durable without it, except the access times of recent reads, which it writes too.
+/// NO when the access times could not be written (they are kept, and written by a later flush) or the merge failed.
 - (BOOL)flushManifest;
 
 #pragma mark - Get Storage Status

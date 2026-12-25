@@ -11,29 +11,12 @@
 #import <AVFoundation/AVAssetImageGenerator.h>
 #import "HJMemoryCache.h"
 #import "HJDiskCache.h"
-#import <CommonCrypto/CommonCrypto.h>
 
 /// Use the key as file name only when it is safe; otherwise fall back to its SHA-256.
-static NSString *HJVideoSafeBaseName(NSString *key) {
-    BOOL safe = key.length > 0 &&
-                [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 200 &&
-                ![key hasPrefix:@"."] &&
-                [key rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location == NSNotFound;
-    if (safe) return key;
-    const char *str = key.UTF8String ?: "";
-    unsigned char r[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(str, (CC_LONG)strlen(str), r);
-    static const char table[] = "0123456789abcdef";
-    char hex[CC_SHA256_DIGEST_LENGTH * 2];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-        hex[i * 2] = table[r[i] >> 4];
-        hex[i * 2 + 1] = table[r[i] & 0x0F];
-    }
-    return [[NSString alloc] initWithBytes:hex length:sizeof(hex) encoding:NSASCIIStringEncoding];
-}
+extern NSString *_HJCacheSafeBaseName(NSString *key); // HJImageCache.m
 
 static NSString *HJVideoFileNameForKey(NSString *key) {
-    return [NSString stringWithFormat:@"%@.mp4", HJVideoSafeBaseName(key)];
+    return [NSString stringWithFormat:@"%@.mp4", _HJCacheSafeBaseName(key)];
 }
 
 static inline dispatch_queue_t HJCacheVideoCacheIOQueue(void) {
@@ -60,7 +43,7 @@ static id HJVideoUnarchivedExtendedData(NSData *data) {
 @end
 @interface _HJDiskWriteOrder : NSObject
 - (_HJDiskWriteTicket *)beginWriteForKey:(NSString *)key;
-- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(nullable void (^)(void))change;
+- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(nullable BOOL (^)(void))change;
 - (void)removeAllWithChange:(void (^)(void))change;
 @end
 
@@ -165,11 +148,23 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
     return [self initWithPath:@""];
 }
 
+// Both initializers are designated, and none calls the other: a Swift subclass that overrides only the older one has a
+// stub for the other that traps.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-designated-initializers"
 - (instancetype)initWithPath:(NSString *)path {
+    return [self _initWithPath:path multiProcess:NO];
+}
+
+- (instancetype)initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
+    return [self _initWithPath:path multiProcess:multiProcess];
+}
+
+- (instancetype)_initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
     if (path.length == 0) return nil;
     NSString *name = [path lastPathComponent];
     
-    HJDiskCache *diskCache = [[HJDiskCache alloc] initWithPath:path];
+    HJDiskCache *diskCache = [[HJDiskCache alloc] initWithPath:path storageType:HJKVStorageTypeMixed inlineThreshold:20 * 1024 multiProcess:multiProcess];
     if (!diskCache) return nil;
     // raw video data; refused when the path holds HJCommonCache's archived objects (see HJDiskCache.m)
     if ([diskCache _claimFormat:2 fileNameBlock:^NSString *(NSString *key) { return HJVideoFileNameForKey(key); }] < 0) return nil;
@@ -180,6 +175,7 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
     _path = [path copy];
     return self;
 }
+#pragma clang diagnostic pop
 
 #pragma mark - Access Methods
 
@@ -193,20 +189,16 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 
 - (void)setVideo:(PHAsset *)video videoData:(NSData *)videoData forKey:(NSString *)key withType:(HJCachesType)type
       completion:(nullable void(^)(BOOL stored))completion {
+    key = [key copy];
     if (!key || video == nil) { HJVideoCacheCallBack(completion, NO); return; }
+    videoData = [videoData copy];
     
     // The turn is taken now, the disk is changed once exported: a later write or removal of the key wins
     // even if this one is still exporting (see "Write order" in HJDiskCache.m).
     _HJDiskWriteOrder *order = [_diskCache _writeOrder];
     _HJDiskWriteTicket *ticket = [order beginWriteForKey:key];
-    __weak typeof(self) _self = self;
+    // the cache stays alive until the video is stored
     dispatch_async(HJCacheVideoCacheIOQueue(), ^{
-        __strong typeof(_self) self = _self;
-        if (!self) {
-            [order endWrite:ticket change:nil];
-            HJVideoCacheCallBack(completion, NO);
-            return;
-        }
         [self storeAsset:video videoData:videoData forKey:key ticket:ticket completion:completion];
     });
 }
@@ -224,26 +216,23 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
                   forKey:(NSString *)key
                 withType:(HJCachesType)type
               completion:(nullable void(^)(BOOL stored))completion {
+    key = [key copy];
     if (!key || path == nil) { HJVideoCacheCallBack(completion, NO); return; }
+    path = [path copy];
+    videoData = [videoData copy];
     
     HJDiskCache *diskCache = _diskCache;
     _HJDiskWriteOrder *order = [diskCache _writeOrder];
     _HJDiskWriteTicket *ticket = [order beginWriteForKey:key]; // in turn, see setVideo:
-    __weak typeof(self) _self = self;
+    // the cache stays alive until the video is stored
     dispatch_async(HJCacheVideoCacheIOQueue(), ^{
-        __strong typeof(_self) self = _self;
-        if (!self) {
-            [order endWrite:ticket change:nil];
-            HJVideoCacheCallBack(completion, NO);
-            return;
-        }
-        
         // A plain file path: clone the file into the cache (APFS), its bytes never go through memory.
         if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
             // YES unless the change ran and failed: one skipped because a later write replaced it is not a failure
             __block BOOL ok = YES;
-            [order endWrite:ticket change:^{
+            [order endWrite:ticket change:^BOOL{
                 ok = [diskCache _setFileAtPath:path moveFile:NO filename:HJVideoFileNameForKey(key) extendedData:HJVideoArchivedExtendedData(videoData) forKey:key];
+                return ok;
             }];
             HJVideoCacheCallBack(completion, ok);
             return;
@@ -275,8 +264,9 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
                 return;
             }
             __block BOOL ok = YES; // as above
-            [order endWrite:ticket change:^{
+            [order endWrite:ticket change:^BOOL{
                 ok = [diskCache _setFileAtPath:exportedPath moveFile:temporary filename:HJVideoFileNameForKey(key) extendedData:HJVideoArchivedExtendedData(videoData) forKey:key];
+                return ok;
             }];
             // not moved (a later write won, or the move failed): the temp file is ours to delete
             if (temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL];
@@ -297,9 +287,10 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
         // YES unless the change ran and failed: one skipped because a later write replaced it is not a failure
         if (exportedPath) {
             __block BOOL ok = YES;
-            [order endWrite:ticket change:^{
+            [order endWrite:ticket change:^BOOL{
                 // the exported file is registered as is (moved, or the asset's own file cloned): no read back
                 ok = [diskCache _setFileAtPath:exportedPath moveFile:temporary filename:HJVideoFileNameForKey(key) extendedData:extendedData forKey:key];
+                return ok;
             }];
             // not moved (a later write won, or the move failed): the temp file is ours to delete
             if (temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL];
@@ -307,11 +298,12 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
             return;
         }
         [self videoFileRepresentation:video handler:^(NSURL *fileURL) {
+            // Nothing usable (e.g. the asset is in iCloud and the device offline): nothing changes. The video stored
+            // under the key, or an earlier write still exporting, is kept.
             __block BOOL ok = fileURL != nil;
-            [order endWrite:ticket change:^{
-                ok = fileURL && [diskCache _setFileAtPath:fileURL.path moveFile:NO filename:HJVideoFileNameForKey(key) extendedData:extendedData forKey:key];
-                // nothing usable: same as setting a nil object
-                if (!ok) [diskCache removeObjectForKey:key];
+            [order endWrite:ticket change:!fileURL ? nil : ^BOOL{
+                ok = [diskCache _setFileAtPath:fileURL.path moveFile:NO filename:HJVideoFileNameForKey(key) extendedData:extendedData forKey:key];
+                return ok;
             }];
             HJVideoCacheCallBack(completion, ok);
         }];
@@ -328,7 +320,7 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
     // in turn: a write asked for earlier and still exporting does not land after this removal
     HJDiskCache *diskCache = _diskCache;
     _HJDiskWriteOrder *order = [diskCache _writeOrder];
-    [order endWrite:[order beginWriteForKey:key] change:^{ [diskCache removeObjectForKey:key]; }];
+    [order endWrite:[order beginWriteForKey:key] change:^BOOL{ [diskCache removeObjectForKey:key]; return YES; }];
 }
 
 - (BOOL)containsVideoForKey:(NSString *)key {
@@ -342,6 +334,7 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 }
 
 - (void)getVideoForKey:(NSString *)key withBlock:(void(^)(NSData * _Nullable video, HJCachesType type))block {
+    key = [key copy];
     if (!block) return;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *video = nil;
@@ -373,6 +366,7 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 }
 
 - (void)getVideoDataForKey:(NSString *)key withBlock:(void (^)(NSData *videoData))block {
+    key = [key copy];
     if (!key || !block) return;
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -423,7 +417,7 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 
 /// Exports into a temp file (not into the cache directory, so a half written file is never visible there).
 /// The file to store for the asset, per `assetStorage` (see "Asset to file"). `temporary`: the caller owns it.
-/// The file name in the cache stays `<key>.mp4` (getFileNameForKey:), whatever the container.
+/// The preferred file name in the cache is `<key>.mp4` (getFileNameForKey:), whatever the container.
 - (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString *path, BOOL temporary))handler {
     if (!video) return;
     HJVideoAssetStorage storage = self.assetStorage;

@@ -6,6 +6,40 @@
 #import "HJCacheTestCase.h"
 #import <AVFoundation/AVFoundation.h>
 
+/// Stands for a PHAsset: the cache below never asks Photos.
+@interface HJTestVideoAsset : NSObject
+@end
+@implementation HJTestVideoAsset
+@end
+
+/// Exports are delivered by the test: one handler per setVideo:, in call order.
+@interface HJDeferredVideoCache : HJVideoCache
+@property (readonly) NSMutableArray<void (^)(NSString *path, BOOL temporary)> *exports;
+@end
+@implementation HJDeferredVideoCache {
+    NSMutableArray *_exports;
+}
+- (NSMutableArray *)exports {
+    @synchronized (self) { return _exports ?: (_exports = [NSMutableArray new]); }
+}
+- (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString *path, BOOL temporary))handler {
+    @synchronized (self) { [self.exports addObject:[handler copy]]; }
+}
+- (void)videoFileRepresentation:(PHAsset *)asset handler:(void (^)(NSURL *fileURL))handler {
+    handler(nil); // no original file either
+}
+@end
+
+/// Hands its exports to an array of the test, which so does not depend on the cache being alive.
+@interface HJReleasedVideoCache : HJVideoCache
+@property (nonatomic, strong) NSMutableArray *requests;
+@end
+@implementation HJReleasedVideoCache
+- (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString *path, BOOL temporary))handler {
+    @synchronized (self.requests) { [self.requests addObject:[handler copy]]; }
+}
+@end
+
 @interface HJVideoCacheTests : HJCacheTestCase
 @end
 
@@ -259,6 +293,65 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     XCTAssertFalse([cache containsVideoForKey:@"clip"], @"the removal came last");
 }
 
+/// Asks for two assets of one key, in order; their exports wait in `cache.exports`.
+- (void)requestTwoAssetsIn:(HJDeferredVideoCache *)cache results:(NSMutableDictionary<NSNumber *, NSNumber *> *)results {
+    for (NSUInteger i = 0; i < 2; i++) {
+        [cache setVideo:(PHAsset *)[HJTestVideoAsset new] videoData:nil forKey:@"clip" withType:HJCachesTypeDisk completion:^(BOOL stored) {
+            @synchronized (results) { results[@(i)] = @(stored); }
+        }];
+        XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (cache) { return cache.exports.count == i + 1; } } timeout:5]);
+    }
+}
+
+- (NSString *)exportedFileNamed:(NSString *)name data:(NSData *)data {
+    NSString *path = [self pathNamed:name];
+    XCTAssertTrue([data writeToFile:path atomically:YES]);
+    return path;
+}
+
+/// An asset that cannot be fetched (e.g. in iCloud, offline) must not take an earlier export with it.
+- (void)testAFailedAssetKeepsAnEarlierOneStillExporting {
+    HJDeferredVideoCache *cache = [[HJDeferredVideoCache alloc] initWithPath:[self pathNamed:@"v"]];
+    NSMutableDictionary *results = [NSMutableDictionary new];
+    [self requestTwoAssetsIn:cache results:results];
+    NSData *first = [self dataOfLength:64 * 1024 seed:1];
+    NSString *file = [self exportedFileNamed:@"first.mp4" data:first];
+    cache.exports[1](nil, NO);
+    cache.exports[0](file, YES);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:5]);
+    XCTAssertEqualObjects(results, (@{@0: @YES, @1: @NO}));
+    XCTAssertEqualObjects([cache getVideoForKey:@"clip"], first);
+}
+
+/// Nor the video stored before.
+- (void)testAFailedAssetKeepsTheStoredVideo {
+    HJDeferredVideoCache *cache = [[HJDeferredVideoCache alloc] initWithPath:[self pathNamed:@"v"]];
+    NSMutableDictionary *results = [NSMutableDictionary new];
+    [self requestTwoAssetsIn:cache results:results];
+    NSData *first = [self dataOfLength:64 * 1024 seed:1];
+    NSString *file = [self exportedFileNamed:@"first.mp4" data:first];
+    cache.exports[0](file, YES);
+    cache.exports[1](nil, NO);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:5]);
+    XCTAssertEqualObjects([cache getVideoForKey:@"clip"], first);
+}
+
+/// Exports that end in the other order: the asset asked for last stays, and the replaced file is deleted.
+- (void)testAnEarlierExportEndingLastNeverLands {
+    HJDeferredVideoCache *cache = [[HJDeferredVideoCache alloc] initWithPath:[self pathNamed:@"v"]];
+    NSMutableDictionary *results = [NSMutableDictionary new];
+    [self requestTwoAssetsIn:cache results:results];
+    NSData *second = [self dataOfLength:64 * 1024 seed:2];
+    NSString *firstFile = [self exportedFileNamed:@"first.mp4" data:[self dataOfLength:64 * 1024 seed:1]];
+    NSString *secondFile = [self exportedFileNamed:@"second.mp4" data:second];
+    cache.exports[1](secondFile, YES);
+    cache.exports[0](firstFile, YES);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:5]);
+    XCTAssertEqualObjects(results, (@{@0: @YES, @1: @YES}));
+    XCTAssertEqualObjects([cache getVideoForKey:@"clip"], second);
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:firstFile]);
+}
+
 - (void)testRemoveAllWinsOverAnEarlierWriteByPath {
     HJVideoCache *cache = [self cacheNamed:@"v"];
     NSString *source = [self pathNamed:@"source.mp4"];
@@ -435,6 +528,95 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     }], @"the file cannot be written");
     [self setTempDirectoriesUnder:path writable:YES];
     XCTAssertEqualObjects([cache getVideoForKey:@"clip"], content, @"the old video is kept");
+}
+
+
+- (void)testArgumentsAreTheOnesAtSubmission {
+    HJDeferredVideoCache *cache = [[HJDeferredVideoCache alloc] initWithPath:[self pathNamed:@"c"]];
+    NSString *first = [self pathNamed:@"a.mp4"], *second = [self pathNamed:@"b.mp4"];
+    NSData *video = [self dataOfLength:4096 seed:1], *expected = [self dataOfLength:16 seed:2];
+    [video writeToFile:first atomically:YES];
+    [[self dataOfLength:4096 seed:3] writeToFile:second atomically:YES];
+    for (int i = 0; i < 50; i++) { // the IO queue may win the race once, not each time
+        NSString *key = [NSString stringWithFormat:@"k%d", i];
+        NSMutableString *path = [first mutableCopy];
+        NSMutableData *extra = [expected mutableCopy];
+        XCTestExpectation *done = [self expectationWithDescription:key];
+        [cache setVideoWithPath:path videoData:extra forKey:key withType:HJCachesTypeDisk completion:^(BOOL ok) { [done fulfill]; }];
+        [path setString:second];
+        [extra resetBytesInRange:NSMakeRange(0, extra.length)];
+        [self waitForExpectations:@[done] timeout:5];
+        XCTAssertEqualObjects([cache getVideoForKey:key], video);
+        XCTAssertEqualObjects([cache getVideoDataForKey:key], expected);
+    }
+}
+
+- (void)testAVideoIsStoredWhenTheCacheIsReleasedRightAfterTheCall {
+    NSString *source = [self pathNamed:@"source.mp4"];
+    XCTAssertTrue([[self dataOfLength:100 * 1024 seed:1] writeToFile:source atomically:YES]);
+    for (int i = 0; i < 10; i++) {
+        NSString *name = [NSString stringWithFormat:@"v%d", i];
+        XCTestExpectation *stored = [self expectationWithDescription:name];
+        @autoreleasepool {
+            [[self cacheNamed:name] setVideoWithPath:source videoData:nil forKey:@"k" withType:HJCachesTypeDisk completion:^(BOOL ok) {
+                XCTAssertTrue(ok);
+                [stored fulfill];
+            }];
+        }
+        [self waitForExpectations:@[stored] timeout:5];
+        XCTAssertTrue([[self cacheNamed:name] containsVideoForKey:@"k"]);
+    }
+}
+
+- (void)testAVideoAssetIsStoredWhenTheCacheIsReleasedRightAfterTheCall {
+    NSString *export = [self pathNamed:@"export.mp4"];
+    XCTAssertTrue([[self dataOfLength:100 * 1024 seed:1] writeToFile:export atomically:YES]);
+    NSMutableArray *requests = [NSMutableArray new];
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    @autoreleasepool {
+        HJReleasedVideoCache *cache = [[HJReleasedVideoCache alloc] initWithPath:[self pathNamed:@"v"]];
+        cache.requests = requests;
+        [cache setVideo:(PHAsset *)[HJTestVideoAsset new] videoData:nil forKey:@"k" withType:HJCachesTypeDisk completion:^(BOOL ok) {
+            XCTAssertTrue(ok);
+            [stored fulfill];
+        }];
+    }
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (requests) { return requests.count == 1; } } timeout:5]);
+    void (^deliver)(NSString *, BOOL) = requests.firstObject;
+    deliver(export, YES);
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertTrue([[self cacheNamed:@"v"] containsVideoForKey:@"k"]);
+}
+
+- (void)testVideoFileWithEmbeddedNULInKey {
+    HJVideoCache *cache = [self cacheNamed:@"v"];
+    NSString *source = [self pathNamed:@"source.mp4"];
+    NSData *data = [self dataOfLength:64 * 1024 seed:6];
+    XCTAssertTrue([data writeToFile:source atomically:YES]);
+    XCTestExpectation *done = [self expectationWithDescription:@"stored"];
+    [cache setVideoWithPath:source videoData:nil forKey:@"a\0b" withType:HJCachesTypeDisk completion:^(BOOL stored) {
+        XCTAssertTrue(stored);
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[done] timeout:5];
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:[cache getPathForKey:@"a\0b"]], data);
+}
+
+- (void)testVideosFollowTheOtherProcess {
+    HJVideoCache *cache = [[HJVideoCache alloc] initWithPath:[self pathNamed:@"m"] multiProcess:YES];
+    XCTAssertTrue(cache.diskCache.multiProcess);
+    HJKVStorage *other = [[HJKVStorage alloc] initWithPath:[self pathNamed:@"m"] type:HJKVStorageTypeMixed multiProcess:YES];
+    NSData *data = [self dataOfLength:30000 seed:1];
+    XCTAssertTrue([other saveItemWithKey:@"k" value:data filename:@"k.mp4" extendedData:nil]);
+    XCTAssertTrue([cache containsVideoForKey:@"k"]);
+    XCTAssertTrue([other removeAllItems]);
+    XCTAssertFalse([cache containsVideoForKey:@"k"]);
+}
+
+- (void)testNoVideoIsNil {
+    HJVideoCache *cache = [[HJVideoCache alloc] initWithPath:[self pathNamed:@"none"]];
+    XCTAssertNil([cache getVideoForKey:@"clip"]);
+    XCTAssertNil([HJVideoCache getImageForVideo:[NSURL fileURLWithPath:[self pathNamed:@"none.mp4"]]]);
 }
 
 @end

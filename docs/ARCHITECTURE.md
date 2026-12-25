@@ -1,18 +1,18 @@
 # HJCache 架构说明
 
-适用版本：3.0.0
+适用版本：3.1.0
 
 ## 概览
 
-HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底层 HJKVStorage 用 SQLite 索引加数据文件存字节，HJMemoryCache 和 HJDiskCache 在它之上提供内存与磁盘缓存，HJCommonCache 把两者组合成两级缓存，最上层是面向业务的图片、视频、资源缓存和 SDWebImage 桥接。库代码（.h 加 .m）约 6,100 行，分三个子模块发布，CocoaPods 的 subspec 与 SwiftPM 的 product 一一对应、共用同一套源码目录。
+HJCache 3.1.0 是一个 iOS 15+ 的 Objective-C 缓存库，分四层：最底层 HJKVStorage 用 SQLite 索引加数据文件存字节，HJMemoryCache 和 HJDiskCache 在它之上提供内存与磁盘缓存，HJCommonCache 把两者组合成两级缓存，最上层是面向业务的图片、视频、资源缓存和 SDWebImage 桥接。库代码（.h 加 .m）约 11,300 行，分三个子模块发布，CocoaPods 的 subspec 与 SwiftPM 的 product 一一对应、共用同一套源码目录。
 
 | 子模块 | 目录 | 包含 | 依赖 |
 | --- | --- | --- | --- |
 | Core（默认） | HJCache/Core | HJKVStorage、HJMemoryCache、HJDiskCache、HJCommonCache | UIKit、QuartzCore、CoreFoundation；系统 SQLite 运行时加载 |
-| Default | HJCache/Default | HJImageCache、HJVideoCache、HJResourceCache | Core、Photos、AVFoundation、ImageIO、MobileCoreServices |
-| SDBridge | HJCache/SDBridge | HJCommonCache、HJDiskCache、HJMemoryCache 的 SDWebImage 适配分类 | Core、SDWebImage（SwiftPM 要求 5.1.0+） |
+| Default | HJCache/Default | HJImageCache、HJVideoCache、HJResourceCache | Core、Photos、AVFoundation、ImageIO、UniformTypeIdentifiers |
+| SDBridge | HJCache/SDBridge | HJCommonCache、HJDiskCache、HJMemoryCache 的 SDWebImage 适配分类 | Core、SDWebImage（5.4.0 起） |
 
-主要代码量集中在 HJKVStorage.m（1,346 行）、HJResourceCache.m（790 行）和 HJDiskCache.m（675 行）。
+主要代码量集中在 HJKVStorage.m（约 4,000 行）、HJDiskCache.m（约 1,100 行）和 HJResourceCache.m（约 1,050 行），其中很大一部分是说明设计的注释。
 
 ![HJCache 分层结构](images/architecture.png)
 
@@ -24,15 +24,15 @@ HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底�
 
 ### Package.swift
 
-- swift-tools-version 5.5，平台 iOS 11。三个 product：HJCache（target 路径 HJCache/Core）、HJCacheDefault（HJCache/Default，依赖 HJCache）、HJCacheSDBridge（HJCache/SDBridge，依赖 HJCache 和 SDWebImage `from: "5.1.0"`）。
+- swift-tools-version 5.5，平台 iOS 15。三个 product：HJCache（target 路径 HJCache/Core）、HJCacheDefault（HJCache/Default，依赖 HJCache）、HJCacheSDBridge（HJCache/SDBridge，依赖 HJCache 和 SDWebImage `from: "5.4.0"`）。
 - 每个 target 的 `publicHeadersPath` 都是 `.`，直接沿用 CocoaPods 的目录布局，所以 podspec 和 Package.swift 共用源码。
-- 不链接 sqlite3：Core 只链接 UIKit、QuartzCore、CoreFoundation（原因见 HJKVStorage）；Default 额外链接 Photos、AVFoundation、ImageIO、MobileCoreServices。
+- 不链接 sqlite3：Core 只链接 UIKit、QuartzCore、CoreFoundation（原因见 HJKVStorage）；Default 额外链接 Photos、AVFoundation、ImageIO、UniformTypeIdentifiers。
 
 ### HJCache.podspec
 
-- 版本 3.0.0，`default_subspec = 'Core'`；顶层 `source_files` 只有 HJCache/Core/HJCache.h。
-- subspec Core（HJCache/Core/*.{h,m}）、Default（依赖 Core，加 Photos、AVFoundation、ImageIO、MobileCoreServices）、SDBridge（依赖 Core 和 `SDWebImage', '~> 5.1'`）。
-- SDWebImage 的下限与 SwiftPM 一致（5.1.0 起，不跨到 6.x）；桥接代码用到的 SD 接口按 5.x 编写。
+- 版本 3.1.0，`default_subspec = 'Core'`；顶层 `source_files` 只有 HJCache/Core/HJCache.h。
+- subspec Core（HJCache/Core/*.{h,m}）、Default（依赖 Core，加 Photos、AVFoundation、ImageIO、UniformTypeIdentifiers）、SDBridge（依赖 Core 和 `SDWebImage', '~> 5.4'`）。
+- SDWebImage 的下限与 SwiftPM 一致（5.4.0 起，不跨到 6.x；更早的版本没有 `sd_extendedObject`）；桥接代码用到的 SD 接口按 5.x 编写。
 
 ### HJCache.h（伞头文件）
 
@@ -58,11 +58,12 @@ HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底�
 
 | 路径 | 内容 |
 | --- | --- |
-| manifest.sqlite（及 -wal、-shm） | manifest 表：key、filename、size、inline_data、modification_time、last_access_time、extended_data、file_id（数据文件的 inode，旧库打开时自动加列）；主键 key，按 last_access_time 建索引。hj_meta 表记录数据库文件自身的 inode |
+| manifest.sqlite（及 -wal、-shm） | manifest 表：key、filename、size、inline_data、modification_time、last_access_time、extended_data、file_id（数据文件的 inode，旧库打开时自动加列）；主键 key，按 last_access_time 建索引，文件行另按 filename 建部分索引（查文件名是否被占用；旧库打开时自动补建）。hj_meta 表记录数据库文件自身的 inode |
 | data/ | 每个以文件存储的值一个文件 |
 | trash/ | 待删除的文件，后台串行队列批量删除 |
-| tmp/ | 写入中的临时文件，写完后 rename 进 data/；崩溃残留超过 10 分钟的在启动时清理 |
-| version | 布局版本号，当前为 "3"；与之不符（2.x 的 manifest.plist、1.0.x 没有版本文件）时整体清空一次，再写入版本号。读不了（EPERM 等，不是“不存在”）时不清空，见下文“打开” |
+| tmp/ | 写入中的临时文件，写完后 rename 进 data/；崩溃残留超过 10 分钟的在启动时清理。按 ctime 判断：移动、克隆进来的文件保留原来的修改时间，可能很旧，而 ctime 是进入 tmp/ 的时刻。只清理 UUID 名字的文件（trash/ 也一样） |
+| shared | 只在多进程模式下有：跨进程锁和共享内存，见“多进程” |
+| version | 布局版本号，当前为 "3"；更早的版本号（2.x 的 manifest.plist）整体清空一次，再写入版本号；更新的版本号（新版 App 写的，降级后读到）不删除也不打开；文件不存在、为空或不是数字时，先看现有数据库是不是 3.0.0 及以后的布局（1.0.x 没有版本文件）。读不了（EPERM 等，不是“不存在”）时不清空，见下文“打开” |
 
 **三种存储类型（HJKVStorageType）**
 
@@ -76,12 +77,13 @@ HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底�
 
 **公开接口要点**
 
-- 保存：`saveItemWithKey:value:filename:extendedData:`；`saveItemWithKey:fileAtPath:moveFile:filename:extendedData:` 把已有文件入库，存为文件时用 rename（moveFile YES）或复制（APFS 上是 clone），字节不经过内存；存为内联值时先映射读入，成功后按需删除源文件。移动失败不会把源文件放回原处。
+- 保存：`saveItemWithKey:value:filename:extendedData:`；`saveItemWithKey:fileAtPath:moveFile:filename:extendedData:` 把已有文件入库，存为文件时用 rename（moveFile YES）或复制（APFS 上是 clone），字节不经过内存；存为内联值时先映射读入，成功后按需删除源文件。移动后没能入库（索引写入失败、目录不可写等）时，用 `RENAME_EXCL` 把文件放回原处（`_discardTempFile:source:`），inode 和修改时间不变；原处已有新文件时不覆盖，删除移来的文件。进程在两步之间结束时放不回去。
 - `updateItemExtendedData:forKey:` 只改扩展数据列，不读写值；key 不存在时返回 NO，什么也不写。
+- 扩展数据为 nil 时存 NULL，长度为 0 时存空 BLOB，读取时分别得到 nil 和空的 NSData。
 - 删除：`removeItemForKey(s):`、`removeItemsLargerThanSize:`、`removeItemsEarlierThanTime:`、`removeItemsToFitSize:`、`removeItemsToFitCount:`、`removeAllItems`、`removeAllItemsWithProgressBlock:endBlock:`。
 - 读取：`getItemForKey:`（值和扩展数据，算一次访问）、`getItemInfoForKey:`（只要元信息，不算访问）、`getItemValueForKey:`、`getItemExtendedDataForKey:`（不读值，但会 stat 数据文件确认存在，算一次访问）、`getItemFilePathForKey:`（数据文件路径；内联值、不存在或文件丢失时为 nil，不算访问）。
 - 状态：`itemExistForKey:`、`getItemsCount`（int，超过 INT_MAX 时截断）、`getItemsSize`（int64_t）。
-- `flushManifest`：写回待写的访问时间，并在 checkpointer 连接上做一次 PASSIVE 检查点。不调用它也不会丢已提交的修改。
+- `flushManifest`：写回待写的访问时间，并在 checkpointer 连接上做一次 PASSIVE 检查点。访问时间没写成或检查点出错时返回 NO；其他连接正忙不算出错。不调用它也不会丢已提交的修改。
 
 **运行时加载系统 SQLite。** `HJSQLite()` 用 `dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY | RTLD_LOCAL)` 加 `dlsym` 取得 20 个函数，只做一次（dispatch_once），句柄不关闭。源码里不 `#import <sqlite3.h>`（开启 clang modules 时这一句就会给目标文件加上 `-lsqlite3` 自动链接），工程配置里也不链接 `-lsqlite3`。原因：静态链接时，排在静态 SQLCipher（WCDB、FMDB/SQLCipher 等）前面的 `-lsqlite3` 会让 SQLCipher 自己的调用绑定到系统库，数据库静默失去加密。RTLD_LOCAL 让 HJCache 完全不参与 App 的符号解析。一个进程里两份 SQLite 是安全的，只要它们不打开同一个数据库文件。任何符号缺失或加载失败，`initWithPath:type:` 返回 nil。
 
@@ -97,22 +99,22 @@ HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底�
 
 连接以 `SQLITE_OPEN_NOMUTEX` 打开（同步由 HJKVStorage 自己的锁负责）。预编译语句按 SQL 文本缓存在 CFDictionary 里，取出时先 reset 再 `clear_bindings`：可选参数没绑定时必须是 NULL，不能残留上一次的值。每条语句执行完立即 reset，尽快释放读写锁。
 
-**线程模型。** 一把 `pthread_mutex_t`，属性为 `PTHREAD_MUTEX_POLICY_FAIRSHARE_NP`（公平锁）：连续的删除或写入不会饿死读，反之亦然。锁保护数据库连接、计数、待写访问时间，以及必须和索引保持一致的元数据系统调用（rename 进 data/、移进 trash/）。数据文件的字节读写不持锁：
+**线程模型。** 一把 `pthread_mutex_t`，属性为 `PTHREAD_MUTEX_POLICY_FAIRSHARE_NP`（公平锁）：连续的删除或写入不会饿死读，反之亦然。锁保护数据库连接、计数、待写访问时间，以及必须和索引保持一致的元数据系统调用（rename 进 data/、删除或移进 trash/）。数据文件的字节读写不持锁：
 
-- 写文件：先写到 tmp/ 下的唯一文件（`open(O_CREAT | O_EXCL)` 加循环 `write`，比 `-[NSData writeToFile:]` 便宜；tmp/ 被外部删掉时重建一次再试），再在锁内 rename 到 data/ 并登记索引。同一个 key 的并发写，最后提交的胜出。登记失败时，新文件和旧行一起删掉。
+- 写文件：先写到 tmp/ 下的唯一文件（`open(O_CREAT | O_EXCL)` 加循环 `write`，比 `-[NSData writeToFile:]` 便宜；tmp/ 被外部删掉时重建一次再试），再在锁内 rename 到 data/ 并登记索引。key 不能为空，且必须能转成 UTF-8（含半个代理对的会被拒绝：否则会被存成 NULL，再也读不到）；key 按完整的 UTF-8 字节绑定，含 NUL 的 key 互不混淆。读取 SQLite 文本及枚举文件时保留键和文件名开头的 U+FEFF 字符。文件名必须是单个路径组件：不含 `/` 和 NUL，不是 `.` 或 `..`，不超过 255 个字符（UTF-16）；`:`、`\` 是普通字符，HJDiskCache 为 `a.jpg:large` 这类 key 生成的默认文件名就带有它们。首选名已占用，或文件系统因字符拒绝它时（EILSEQ，例如 U+FFFE 和未分配的码位，事先无法判断），改用唯一文件名，尽量保留扩展名；扩展名也被拒绝时不带扩展名。同一个 key 的并发写以最后一次成功提交为准。已有的行用 UPDATE 原地更新，不重写没有变化的索引。提交成功后才清理旧文件，失败时清理本次写入的文件。所以每次覆盖写都会换一个文件：之前取得的路径随之失效，需要时重新取。
 - 读文件：锁内查行，锁外读文件。文件不存在时再次进锁检查：行仍指向同一个文件且文件仍然缺失才删除该行；行已被替换就用新行重试，最多 3 次。
-- 删除：锁内只把文件 rename 进 trash/（rename 失败且不是 ENOENT 时就地 unlink）；解锁时如有需要，调度一次清空 trash 的任务。清空任务用原子标志合并，连续多次删除只调度一遍；任务开始时先清标志，执行期间新进 trash 的文件会再调度一遍。
+- 删除：文件确认没有被其他行引用后，不超过 256KB（`kUnlinkInPlaceSize`）的在锁内直接 unlink，耗时和一次 rename 相当，还省掉后台再删一遍；更大的释放空间较慢，锁内只 rename 进 trash/（rename 失败且不是 ENOENT 时就地 unlink）；解锁时如有需要，调度一次清空 trash 的任务。清空任务用原子标志合并，连续多次删除只调度一遍；任务开始时先清标志，执行期间新进 trash 的文件会再调度一遍。
 - 内联值在锁内整体拷入拷出，所以单个内联值和扩展数据都限制在 256MB 以内，超过返回 NO。
 - 数据文件超过 1MB 时用 `NSDataReadingMappedIfSafe` 内存映射；更小的用 `open/fstat/read` 读进 malloc 的缓冲区，再 `dataWithBytesNoCopy`。
 
-**读操作不写库。** 访问时间先记在内存字典 `_pendingAccess` 里，攒到 256 条时用一个事务写回；在按访问时间删除之前（`_dbEnumerateByAccessTime`、`removeItemsEarlierThanTime:`）、`flushManifest` 和关闭连接时也会先写回。保存或删除某个 key 时，会丢掉它待写的访问时间。`getItemInfoForKey:` 返回的 accessTime 会优先取内存里待写的值。
+**读操作不写库。** 访问时间先记在内存字典 `_pendingAccess` 里，攒到 256 条时用一个事务写回；在按访问时间删除之前（`_dbEnumerateByAccessTime`、`removeItemsEarlierThanTime:`）、`flushManifest` 和关闭连接时也会先写回。保存或删除某个 key 时，会丢掉它待写的访问时间。写回失败时整个事务回滚，待写的访问时间全部保留，依赖它的淘汰停止并返回 NO；读操作触发的写回失败后，再攒 256 条才重试。`getItemInfoForKey:` 返回的 accessTime 会优先取内存里待写的值。
 
 **计数与总大小。** `_itemCount`、`_itemSize` 是 int64 运行总计，读取 O(1)。打开时不计算（缓存常在启动时打开，往往到后来的 trim 才需要总计），第一次被用到时用 `select count(*), ifnull(sum(size), 0)` 扫一遍加载，之后每次插入、替换、删除同步更新。批量删除事务回滚时标记为失效，下次用到再重新加载；重置后的新库直接置为 0 且有效。
 
 **WAL 检查点**
 
 1. 后台被动检查点：每次提交都计数，累计 128 次写入或 4MB 写入量时，在 checkpoint 串行队列上、用独立的 `_HJKVCheckpointer` 连接做 PASSIVE 检查点，不占存储锁。调度用原子标志合并。新连接先执行一次 `select count(*) from sqlite_master` 才能发现 WAL。
-2. 空闲截断：每次写入递增 `_writeSerial`，并确保有一个 2 秒后的空闲检查任务。任务发现期间又有写入就再推迟 2 秒；否则先在锁外做一次 PASSIVE 检查点，再进锁，确认这期间仍无写入后，在主连接上做 TRUNCATE 检查点，把 WAL 清到 0 字节。此时 checkpointer 连接通常空闲，只有另一个线程的 `flushManifest` 可能重叠，这时最多等 busy_timeout，超时就跳过本次截断。没有它，WAL 会一直保持历史最大尺寸，也增加下次启动的恢复工作。
+2. 空闲截断：每次写入递增 `_writeSerial`，并确保有一个 2 秒后的空闲检查任务。任务发现期间又有写入就再推迟 2 秒；否则先在锁外做一次 PASSIVE 检查点，再进锁，确认这期间仍无写入后，在主连接上做 TRUNCATE 检查点，把 WAL 清到 0 字节。此时 checkpointer 连接通常空闲，只有另一个线程的 `flushManifest` 可能重叠，这时跳过本次截断。没有空闲截断，WAL 会一直保持历史最大尺寸，也增加下次启动的恢复工作。 TRUNCATE 期间 `busy_timeout` 设为 0：另一个进程正在读 WAL 时立即放弃，不让其他线程和进程等（以前最多占锁 1 秒），2 秒后再试，最多 5 次。
 3. 按大小或数量的 trim 只有删除不少于 32 条时才立即调度检查点；小 trim（HJDiskCache 每次超限写入后都会触发）按普通写入计数。每次 trim 都做检查点曾让超限写入高峰的吞吐下降约 20%。按大小删除（`removeItemsLargerThanSize:`）、按时间删除和带进度的全部删除只要删了条目就调度检查点。
 
 **删除原语的边界值**
@@ -126,36 +128,60 @@ HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底�
 
 按大小、数量淘汰时先写回访问时间，再按 last_access_time 升序遍历（走 last_access_time 索引，取够一批就停）。访问时间精度是秒，同一秒内的条目顺序不确定。
 
-**分批删除**（"Removals in batches"，`_removeInBatches:`，每批 `kRemoveBatchSize` = 256 行）：按数量、大小、时间、"大于某大小"的 trim，以及 `removeItemForKeys:` 超过 256 个 key 时，每批一个事务，批与批之间释放锁。以前一次 trim 在一个事务、一次持锁里删完：File 类型 1 万删到 5 千要约 0.5 秒的 rename（移入 trash/），期间这个存储的读写全部等待。
-- 批内不变：删行和把文件移入 trash/ 在同一次持锁、同一个事务里，行和文件仍然一起消失。
+**分批删除**（"Removals in batches"，`_removeInBatches:`，每批 `kRemoveBatchSize` = 256 行）：按数量、大小、时间、"大于某大小"的 trim，以及 `removeItemForKeys:` 超过 256 个 key 时，每批一个事务，提交后才删除该批不再被引用的文件（大文件移进 trash/），批与批之间释放锁。以前一次 trim 在一个事务、一次持锁里删完：File 类型 1 万删到 5 千要约 0.5 秒的 rename（移入 trash/），期间这个存储的读写全部等待。 取 key 的查询必须完整读完（`SQLITE_DONE`，或本批已取够）才算数：中途出错时这一批不删，接口返回 NO。 按键删除在各批之间检查数据库是否被替换或重置，发现变化即返回 NO。
+- 批内：一个事务删行，提交成功后在同一次持锁里删除文件，所以其他线程看到行和文件一起消失。事务失败时回滚，文件不动；提交后、删文件前进程被杀，留下的孤儿文件由启动扫描清理。
 - 每批单独提交：中途中断只会少删几批，不会有删了一半的行；下次 trim 补上。
 - trim 每批重新选择：用当时的总计和访问时间（按时间删除时每批先写回访问时间），所以期间写入的 key 是新访问，不会被当作旧条目删掉，限额按每批执行时的实际内容判断。给定 key 列表的删除按列表切片。
 - 检查点：一次删除累计不少于 32 条时调度。
-- trash/ 只在最后一批之后清空一次：每批放锁后就清，会和后续批次往 trash/ 的 rename 争用目录（真机 File 1 万→5 千 399ms 变 484ms）。文件已经移出 data/，这只把释放空间推迟到整个删除结束。
-- 效果与代价（iPhone 17 Pro 真机）：File trim 期间读最长 350ms → 25ms，Mixed 15.5ms → 2.2ms；trim 总耗时 File +15%（351 → 405ms），Mixed/SQLite 多 4–11ms，来自每批一次加锁、提交和重新选取。数据见 docs/benchmarks/kv-trim-batches-2026-12-10.md。
+- trash/ 只在最后一批之后清空一次：每批放锁后就清，会和后续批次往 trash/ 的 rename 争用目录（真机 File 1 万→5 千 399ms 变 484ms）。大文件已经移出 data/，这只把释放空间推迟到整个删除结束。
+- 2026-12-17 起删除文件的方式变了（小文件直接 unlink），模拟器上 File 1 万→5 千比之前快约 16%。
+- 效果与代价（iPhone 17 Pro 真机）：File trim 期间读最长 350ms → 25ms，Mixed 15.5ms → 2.2ms；trim 总耗时 File +15%（351 → 405ms），Mixed/SQLite 多 4–11ms，来自每批一次加锁、提交和重新选取。
 
-**全部删除的两种方式。** `removeAllItems` 是重置：关闭 checkpointer 和主连接，删除数据库三个文件，把整个 data/ 移进 trash/ 后重建，再重新打开并初始化，速度与条目数无关。`removeAllItemsWithProgressBlock:endBlock:` 则先取出全部 key，每 32 个一批、每批一个事务删除，批与批之间释放锁，进度回调在锁外调用（回调里可以使用这个存储），全部成功后调度检查点。
+**全部删除的两种方式。** `removeAllItems` 是重置：关闭 checkpointer 和主连接，删除数据库三个文件，把整个 data/ 移进 trash/ 后重建，再重新打开并初始化，速度与条目数无关。`removeAllItemsWithProgressBlock:endBlock:` 则先取出全部 key，每 32 个一批、每批一个事务删除，批与批之间释放锁，进度回调在锁外调用（回调里可以使用这个存储），全部成功后调度检查点。每次清空单独记录原始键集合。写入值或更新扩展数据成功后，从所有进行中的集合移除该键。每批持锁筛选仍在集合内的键并删除，跳过的键也计入进度。key 只属于取出它们的那个数据库：批与批之间目录被替换时停止并报告错误，新目录里的同名条目不动；期间调用了 `removeAllItems` 时，要删的已经都没了，直接正常结束，之后写入的条目保留。
 
 **持久性与恢复**
 
-- 文件先写 tmp/ 再 rename，不会出现半个文件。写入或删除中途崩溃（含 SIGKILL），最多留下一个临时文件（10 分钟后清理）、一个没有行的数据文件，或一个指向不存在文件的行；后两种由下面的数据文件扫描清理。已提交的修改在 WAL 里，进程被杀不会丢，不依赖进入后台或终止通知。
+- 文件先写 tmp/ 再 rename，不会出现半个文件。进程在一次写入或删除期间被杀，可能留下临时文件或没有行的数据文件，分别由临时文件清理和数据文件扫描处理。已提交的修改在 WAL 里，进程被杀不会丢，不依赖进入后台或终止通知。
 - 值为空（length 0）的保存一律拒绝；读到没有可用值的行（例如空行）时将其删除。
-- 打开连接失败会记录时间和次数，`_dbCheck` 两次重试至少间隔 2 秒，累计失败 8 次后不再重试。
+- 打开连接失败会记录时间和次数，`_dbCheck` 两次重试至少间隔 2 秒，不限次数。
 
 **打开**（"Opening"，`_startupOpenLocked`）。只有确认数据不可用时才清空目录，暂时打不开时保留一切：
 
 | 情况 | 处理 |
 | --- | --- |
-| version 文件不存在或内容不符 | 旧布局：重置目录，写入版本号 |
+| version 文件的版本号比 3 小 | 旧布局：重置目录，写入版本号 |
+| version 文件的版本号比 3 大 | 更新版本的布局：不删除任何东西，存储保持未打开（降级期间没有磁盘缓存）。两种清空也都返回失败：`_resetLocked` 每次先读版本文件（`_mustKeepDirectoryLocked`），任何整体清空的路径都过这一关；版本文件读不了（不是“不存在”）时同样拒绝，因为它可能是更新的版本 |
+| version 文件里不是数字（损坏） | 按文件不存在处理 |
+| version 文件不存在或为空，数据库有 hj_meta 表（3.0.0 起一直有） | 当前布局，只是标记丢了（例如当时磁盘满，没写成）：照常打开并检查值的格式，补写版本号 |
+| version 文件不存在或为空，没有数据库，或数据库没有 hj_meta 表、已损坏 | 新目录或旧布局（1.0.x）：重置目录，写入版本号 |
+| 没有数据库、没有 manifest.plist，version 不是 3，data/ 没有标记（扩展属性 `com.hj.cache.data`，创建 data/ 时和每次打开时写），但 data/ 里有文件 | 不是 HJCache 的目录，路径很可能传错了：不删除任何东西，存储保持未打开，整体清空也返回失败（`_holdsForeignDataLocked`）。HJCache 自己的目录即使只剩 data/（例如系统清理 Caches 时删了一部分），也能凭标记认出来，照常重新开始。升级前就只剩 data/ 的旧目录没有标记，会被当成别人的而不使用，需要手动删除 |
+| version 文件不存在或为空，数据库现在读不了 | 不删除任何东西，存储保持未打开 |
 | version 文件读不了（errno 不是 ENOENT，例如首次解锁前的 EPERM、磁盘满时的错误） | 不删除任何东西，存储保持未打开 |
-| 数据库打开或初始化失败，错误码是 SQLITE_CORRUPT / SQLITE_NOTADB | 真的损坏：重置目录 |
+| 数据库打开或初始化失败，错误码是 SQLITE_CORRUPT / SQLITE_NOTADB | 真的损坏：先重建数据库，保留还能读的条目（见“数据库损坏”）；读不出任何条目，或读不出值的格式，才重置目录 |
 | 数据库打开或初始化失败，其他错误（CANTOPEN、FULL、IOERR、AUTH 等） | 不删除任何东西，存储保持未打开 |
 
-`initWithPath:type:` 在后两种“暂时失败”时仍返回实例（以前是重置或返回 nil）：未打开期间读返回未命中、写返回 NO，`_dbCheck` 每次使用时至多每 2 秒重试一次，不设上限；条件恢复（解锁、空间释放、权限恢复）后自动打开并照常使用原有数据。打开成功之前调用 `removeAllItems` 会照常重置。
+`initWithPath:type:` 在“暂时失败”时仍返回实例（以前是重置或返回 nil）：未打开期间读返回未命中、写返回 NO，`_dbCheck` 每次使用时至多每 2 秒重试一次，不设上限；条件恢复（解锁、空间释放、权限恢复）后自动打开并照常使用原有数据。打开成功之前调用 `removeAllItems` 也会重置，但声明过值的格式的实例要先核对标记（见“值的格式”）。
 
-**文件标识**（"File identity"）。每个文件行在 file_id 列记录数据文件的 inode（写 tmp/ 时 fstat 得到，rename 不改变 inode）。读文件时用同一个 fd 的 fstat 对比：不一致说明这个文件不是这一行写下的（覆盖写时进程在 rename 之后、提交行之前被杀，新文件配上了旧行的 size 和扩展数据），按未命中处理，并在锁内确认行未变后删掉行和文件。`getItemFilePathForKey:` 和 `getItemExtendedDataForKey:` 同样比较。file_id 为空（旧版本写入的行）时不比较。数据库文件自身的 inode 记在 hj_meta 表里：目录被备份恢复或迁移到新设备后 inode 全部改变，打开时发现数据库 inode 不同，就把所有 file_id 置空，而不是把整个缓存当成不一致。
+**目录被删除或替换**（"Directory replaced"，`_lockForChange`）。App 清理 Caches 时可能删掉正在使用的目录，或在原位置放上另一个目录；这时旧连接指向已不在原处的数据库，数据文件却按路径打开。所以每次改动（写入、删除、trim、清空）加锁后先 stat 一次数据库文件，和打开时的设备号、inode 比较；不同就关闭旧连接，在原路径按启动流程重新打开（补齐目录、检查版本和格式），那里什么都没有时从空的开始。读取不检查：在下一次改动之前，仍可能读到旧数据库里的小值。`_root` 是创建时解析掉符号链接的真实路径，之后符号链接改指别处，不会让一个存储分散在两个目录里。
 
-**数据文件扫描**（"Data file scan"，`_scanDataFiles`）。每次打开成功后 1 秒，在 trash 队列上扫描一次 data/（SQLite 类型跳过）：`readdir` 取文件名和 d_ino，不 stat 每个文件；在锁内每次取 1024 行比对，行没有对应文件或 inode 不符的，锁内重新 stat 确认后删除这一行（悬空行）；没有行的文件（孤儿文件，进程在 rename 之后、提交之前被杀），在一次持锁内对照全部文件名确认后移进 trash/。扫描与写入并发安全：候选都在锁内复核，刚写入的文件已经有行。模拟器上 1 万个文件约 11ms。
+**文件标识**（"File identity"）。每个文件行在 file_id 列记录数据文件的 inode（写 tmp/ 时 fstat 得到，rename 不改变 inode）。读文件时用同一个 fd 的 fstat 对比：文件被外部替换或旧版本中断覆盖写时，inode 可能不匹配。此时按未命中处理，并在锁内确认后删除失效的行，清理没有被其他条目引用的文件。删除文件时也用它判断归属：inode 与被删的行一致就是这一行自己的文件；不一致（或没有 file_id 且文件名含非 ASCII 字符）时才查整张表，避免误删旧版本里用另一种 Unicode 写法指向同一文件的条目；没有 file_id 且文件名含非 ASCII 字符的行，以文件系统实际找到的文件为准：第一次用到时列一次 data/，建立“inode → 这些行的文件名”的表（`_namesWithoutID`），之后每次只按索引核对表里的名字是否还在使用；启动扫描用同一张表。写入总会记录 file_id，所以打开期间这类行只减不增，表最多多留文件，不会漏掉。`getItemFilePathForKey:` 和 `getItemExtendedDataForKey:` 同样比较。file_id 为空（旧版本写入的行）时不比较。数据库文件自身的 inode 记在 hj_meta 表里：目录被备份恢复或迁移到新设备后 inode 全部改变，打开时发现数据库 inode 不同，就把所有 file_id 置空，而不是把整个缓存当成不一致。
+
+**值的格式**（"Value format"）。上层缓存存的要么是归档对象，要么是原样数据，读对方的数据只会得到“损坏”的条目。格式记在 hj_meta 表的 value_format 行（1 归档，2 原样），由第一个声明格式的缓存写入；没有标记的旧目录也是这样，不猜测已有内容，也不拒绝。声明时数据库还打不开（例如设备锁屏），就在打开时再比较，不一致则保持关闭：读未命中、写失败，不动已有数据。`removeAllItems`（包括 trim 到 0）删除之前同样要核对（`_mayWipeLocked`）：数据库还没打开时立即再试一次，仍打不开就以只读方式读标记（磁盘满时也能读，可以照常清空腾出空间）；格式不同或读不出标记时返回 NO，什么都不删。没有声明格式的 HJKVStorage 不受限制。重建数据库后重新写入标记。
+
+**数据库损坏**（"Damaged database"，`_noteDamageLocked`、`_repairDamage`、`_rebuildLockedAtStartup:`）。坏一页时数据库仍能打开，大部分条目也能读，但要遍历表或索引的操作都会失败，包括所有 trim，缓存会无限增长。所以使用中只要 SQLite 返回 SQLITE_CORRUPT / SQLITE_NOTADB（磁盘满、忙、权限等错误不算），就在 trash 队列上安排一次修复：
+1. 用两个独立连接，按 rowid 只从表里（不用索引）把还能读的行复制到 tmp/ 下的新数据库，跳过坏的位置，再重建索引。两个连接是必要的：同一连接读到坏页会连同写入一起回滚。
+2. 复制完整并 F_FULLFSYNC 后将新库改名为 `manifest.rebuilt.sqlite`，再完整刷新目录。新库记录源库的设备号和 inode（`rebuilt_from_device`、`rebuilt_from_inode`）。安装前关闭旧库，将 WAL 移到 `manifest.sqlite-wal.rebuild`，再复核主库身份。若身份变更，旁存 WAL 可能属于旧库，也可能属于换进来的库，无法确认，所以既不放回也不删除，而是改名为 `manifest.sqlite-wal.recovery` 留给人工恢复（代码不读它）。只保留最新的一个，`removeAllItems` 等整体清空时一并删除。安装新库并成功刷新目录后，删除本次的旁存 WAL；打开时如果只剩旁存 WAL、没有暂存库，说明新库已经装上，它属于被替换的旧库，直接删除。数据文件保留，孤立文件由后续扫描清理。
+3. 打开时遇到损坏也走同样的重建流程。若值格式或恢复边界无法读取：运行中的实例打开时已读到边界，就沿用它；读到的是“没有边界”（格式已确认），丢了格式就以当前最大 rowid 为边界，只丢了边界那一行就不设边界。冷启动时无法区分首次和再次重建，将 `value_format_unconfirmed` 记为 -1，保留可读条目。解档失败按未命中处理，成功解档也无法解除这项保护。正值边界仍允许用可识别的原有条目确认格式。边界每次打开时加载，重建时随原始 rowid 一起保留。有正值边界时，写入使用高于边界和当前最大值的 rowid。按大小、时间、数量的裁剪照常执行。
+
+整个过程绑定在开始时打开的目录描述符上，删除和改名都相对它进行；改名前核对根目录和数据库仍是复制的那一个（设备号和 inode），变了（目录或数据库被替换）就丢弃重建结果，不碰换进来的库，由下一次修改按“目录被替换”重新打开。核对与改名之间的几微秒里发生的替换仍可能被覆盖。
+
+**安装没完成**（`_finishRebuildLocked`）。改名失败，或进程在 `manifest.rebuilt.sqlite` 写好之后、替换之前被杀，旧库可能已经没有 WAL，所以不再打开它：每次打开前若看到这个文件，先以只读方式读出它记的源库身份，和现在的主库核对：一致才把旧 WAL 挪开并把它装上（挪开之前，正常安装和续装都先完整刷新暂存文件和目录，失败就停：上次可能在暂存改名之后、刷新之前退出），装不上就保持未打开，稍后再试；不一致、主库已不存在或它读不出来，就删掉它，打开现有的库。装上后的目录刷新失败也算没装上：存储关闭，下次访问重新打开。它只在复制完成后出现，复制期间持锁，没有之后的写入，所以它总是最新的。`removeAllItems` 会把它一起删除。
+
+复制因其他原因失败（例如磁盘满）时旧库原样保留，至少 60 秒后（`kMinRepairInterval`）再次遇到损坏时重试。整个过程持锁，读写要等它完成，否则期间的写入会随旧库丢掉；模拟器上 20MB 的库约 0.13 秒，200MB 约 0.6 秒，并需要与旧库相当的临时空间。任何时刻被杀都不丢已提交的写入：要么旧库和它的 WAL 都在，要么新库已经写好，下次打开时装上。SQLite 自带的 `reindex` 遇到坏页直接失败，所以不用。内容被改写、但页结构仍然合法的损坏，SQLite 发现不了，这里也处理不了。
+
+**没有可用键的行**（"Rows without a usable key"）。3.0.0 及更早版本把无法转成 UTF-8 的键存成 NULL，每写一次多一行；损坏也可能留下不是文本的键。这些行读不到，却计入总量。打开 1 秒后先删除 NULL 键的行（走键的索引）；其他的在淘汰或带进度的清空读到时按 rowid 删除，然后重新选取这一批，所以不会先淘汰正常条目。
+
+**数据文件扫描**（"Data file scan"，`_scanDataFiles`）。每次打开成功后 1 秒，在 trash 队列上扫描一次 data/（SQLite 类型跳过）：`readdir` 取文件名和 d_ino，不 stat 每个文件；在锁内每次取 1024 行比对，行没有对应文件或 inode 不符的，锁内重新 stat 确认后删除这一行（悬空行）；没有行的文件（例如进程在安装新文件后、提交索引前被杀），在一次持锁内对照全部文件名和 file_id 确认后删除。没有 file_id 的行（旧版本写入，或备份恢复后）所指的文件，即使目录用另一种 Unicode 写法列出，也不算孤儿（见“文件标识”）。目录在扫描前或扫描中被替换时，索引和 data/ 不再是一套：扫描开始时记下数据库的设备号和 inode，每次持锁、删除悬空行之前、删除每个文件之前都再核对，变了就中止，什么都不删；下一次改动重新打开存储时，会再安排一次扫描。删除文件前还要求它的 inode 与目录列表里的一致。扫描与写入并发安全：候选都在锁内复核，刚写入的文件已经有行。模拟器上 1 万个文件约 11ms。
 
 **持久性等级**（`durability`，HJKVStorageDurability，默认 Default，行为与以前相同）
 
@@ -166,13 +192,28 @@ HJCache 3.0.0 是一个 iOS 11+ 的 Objective-C 缓存库，分四层：最底�
 | Full = 2 | rename 前 `F_FULLFSYNC`（失败时退回 fsync） | synchronous=full、fullfsync、checkpoint_fullfsync | 写入返回 YES 后断电也不丢；每次写入多一次落盘，模拟器上 100KB 文件写入约慢 17 倍 |
 
 HJDiskCache 有同名属性转发。缓存的数据可以重新获取，默认不付这个代价；存放不可重建数据的路径再开启。
-- dealloc 时先设置 `_deallocating`（关闭连接会写回访问时间，这次写入不能再调度任何任务），关闭 checkpointer，再在后台任务保护下关闭主连接；最后关闭的连接会自行合并 WAL。
+- **挂起**（"Suspension"）。目录在 App Group 容器里时，进程挂起时占着文件锁会被系统终止（0xdead10cc）。App 进后台后（扩展里则始终如此），`_lock` 先确保有一个 expiring activity 在运行；0.3 秒没有使用就结束它。时间用完时，等当前操作和 checkpoint 做完，持锁停用数据库最多 7 秒（实测结束后约 5 秒才挂起）。主线程要用、或 App 回到前台时立即恢复，之后 30 秒内不再申请。其他目录只多一次原子读。
+- **多进程**（"Several processes"，`multiProcess:YES`，默认关闭）。目录里的 `shared` 文件（32KB）有两个作用。
+  - 锁对象和通知名都由目录的 `realpath` 决定（`HJCanonicalPath`），所以 `/var` 和 `/private/var` 两种写法是同一个。`shared` 大小不对且有内容时不是自己的文件，不覆盖，存储不可用。
+  - 跨进程锁：`fcntl` 锁，在 `_lock` 之前放开。空闲时在持有 `_lock` 的情况下直接取得；被占用时先放开 `_lock` 再等（`_lockProcesses`），所以本进程的写入、收尾在等对方时，读取照常进行。等到之后只用几毫秒尝试取回 `_lock`，取不到就放开跨进程锁重来，避免在挂起前的停用期间占着文件锁。尝试期间（`_ownerWaits`）新来的读取先让一下，最多约 10 毫秒：公平锁在有线程排队时 `trylock` 不会成功，多个线程连续读取曾让写入等几秒。等待期间 expiring activity 不结束。目录恢复失败的分支也会放开已持有的锁；换用新目录的锁之后，会在新的 `shared` 里重新写上 `changing`。所有修改、打开，以及会替换数据库文件的步骤都在锁内。不用 `flock`：真机上 App 会因为扩展持有的 `flock` 锁在挂起时被终止（5 次 3 次），`fcntl` 锁记录持有进程，10 次 0 次。进程关闭该文件的任何一个描述符都会丢掉 `fcntl` 锁，所以一个目录在进程内只有一个 `_HJKVProcessLock`，别处不能再打开这个文件（包括用 NSFileManager 设置它的属性）。
+  - 共享内存（`HJSharedState`，mmap）：当前数据库的 inode、清空次数、总数，以及按 key 哈希分成 4096 组的修改计数。读只取 `_lock`，比对 inode 就知道数据库有没有被对方换掉；要删除坏条目或写回访问时间时才取跨进程锁。总数在持锁期间标为无效，放锁时写回，所以持锁进程被杀后会重新统计；每次打开也重新统计。
+  - 分批清空和类型间移动用修改计数发现对方的写入，不删对方刚写的内容。每次写入值或更新扩展数据都取一个递增的修改序号（`shared` 里的 `lastChange`），存在 `change_id` 列；清空开始时记下当前序号，序号更大的条目是之后写的，予以保留。单进程模式不加这一列，也不写序号。
+  - checkpointer 的连接只在跨进程锁内打开，避免把新的 WAL 当成旧库的。
+  - 上层的内存缓存（HJMemoryCache.m 的 "Several processes"）：每个条目带一个版本，即放入时对方对这个 key 所在组的修改次数（从磁盘读到的值用读之前的次数）。查找时版本不同就当作没有，调用方去读磁盘。同组其他 key 的修改可能多读一次磁盘，不会返回旧值。清空会让所有组的计数加一，在新数据库的 inode 发布之后才加。
+  - 本进程的写入在落盘之前（`_beginWriteOfKey:` 到 `_endWriteOfKey:`），内存里的值一直有效：它落盘后会覆盖对方此前的写入。
+  - HJCommonCache 和图片填充保护的读取快照由代数（低 32 位）和版本拼成，所以对方修改之后发起的异步读取，不会合并到修改之前开始的读取上。
+  - 对方修改的监听（`HJCacheObservation`，由 HJDiskCache 的 `observeKeys:changeHandler:` 创建）：有进程监听后，`shared` 里的 `observed` 置 1，此后修改计数之后会发一个 Darwin 通知；没有人监听就不发。通知不带内容，监听方比对自己那些 key 的计数，不同才回调。
+  - 每个写入方 50 毫秒内最多发一个通知。监听方收到后立即检查，75 毫秒后再检查一次，如果那时对方仍在修改，再过 75 毫秒继续检查。同时只安排一次“稍后检查”，期间又来通知就把它推迟到该通知之后 75 毫秒，所以检查次数不随通知数增加。注册通知之后也立即检查一次、75 毫秒后再检查一次，覆盖读取初始计数到注册完成之间的修改。写入方取得锁之后、改动之前也会发一个通知（同样受 50 毫秒限制；发过的话，改完后的那个不受限制）。所以最后一次修改不会漏，写入方在修改途中或刚改完就被终止也一样，写入方也不需要定时器。App 进入前台时再检查一次。
+  - 持锁期间 `shared` 里的 `changing` 是持锁进程的 pid。进程在提交之后、计数之前被终止时，它会留在那里，而锁已经放开。任何读取（包括只查内存的）和监听方看到其他进程的 pid 时，会试着取一次锁（不等待）；取得到就说明对方已经退出，于是把所有 key 都算作已修改，内存里的旧值随即失效。之后第一次读写磁盘时再检查数据库文件是否被替换。
+  - 取不到锁（文件无法打开、磁盘满）时存储视为不可用：读不到、写失败、不清空。
+  - 限制：对方内存里还没写回的访问时间不参与淘汰。读取攒满 256 条要写回时，如果对方正占着锁就不等，再攒 256 条后重试。
+- **关闭**（"Closing"）。dealloc 时先设置 `_deallocating`（关闭连接会写回访问时间，这次写入不能再调度任何任务），关闭 checkpointer，再在后台任务保护下关闭主连接；最后关闭的连接会自行合并 WAL。目录在共享容器里、进程可能挂起时，关闭期间另有一个 expiring activity：上一个 activity 结束时往往正好释放最后一个引用。多进程模式下关闭要持跨进程锁：主线程上只尝试一次，对方正占着锁时，把连接转交给一个专门用来关闭的实例（`_initForClosing:`），在后台等锁并关闭；锁空闲时 dealloc 返回前就已关闭。
 
 **约束**
 
 - 尺寸接口都是 64 位（`HJKVStorageItem.size`、`getItemsSize`、`removeItemsLargerThanSize:`、`removeItemsToFitSize:`）。这是相对旧版本的接口变化：Swift 里这些类型从 Int32 变成 Int64，调用方需要改类型；旧代码里用 INT_MAX 表示“不限”的地方，现在表示 2GB 的真实上限，“不限”应传 INT64_MAX。计数仍是 int，INT_MAX 表示不限。
 - modTime、accessTime 是 int 型 Unix 秒。
-- 同一个目录只能有一个实例，两个实例同时操作一个目录会损坏数据。HJDiskCache 用全局表保证这一点；直接使用 HJKVStorage 时由调用方保证。
+- 同一个目录只能有一个实例，两个实例同时操作一个目录会损坏数据（都用多进程模式的除外）。HJDiskCache 用全局表保证这一点；直接使用 HJKVStorage 时由调用方保证。
 - 三个批量读取（`getItemsForKeys:`、`getItemInfoForKeys:`、`getItemValueForKeys:`）按 keys 的顺序返回找到的条目，跳过不存在的；一个都没找到或 keys 为空时返回 nil，不返回空集合。
 
 ### HJMemoryCache（HJMemoryCache.h / HJMemoryCache.m）
@@ -187,13 +228,14 @@ HJDiskCache 有同名属性转发。缓存的数据可以重新获取，默认�
 | --- | --- |
 | countLimit、costLimit | NSUIntegerMax（不限） |
 | ageLimit | DBL_MAX（不限） |
-| autoTrimInterval | 5 秒 |
+| autoTrimInterval | 5 秒（0、负数、NaN、无穷大：关闭） |
 | shouldRemoveAllObjectsOnMemoryWarning、shouldRemoveAllObjectsWhenEnteringBackground | YES |
 | releaseAsynchronously | YES（在低优先级全局队列释放） |
 | releaseOnMainThread | NO |
 
 **线程模型**
 
+- 内部用两倍于 `NSUInteger` 的位宽累计成本，替换、删除和裁剪都按完整总和计算。`totalCost` 超出表示范围时返回 `NSUIntegerMax`。
 - 一把 `os_unfair_lock` 保护链表和字典；另有一个串行队列 `com.hj.cache.memory` 执行 trim。
 - `setObject:forKey:withCost:` 先在锁外复制 key：响应 `copyWithZone:` 的 key 存不可变副本（和 NSDictionary 一样，调用方之后修改自己的 key 不会破坏映射；NSString、NSNumber 这类不可变 key 的 copy 只是 retain）。判断用 `respondsToSelector:`，它走方法缓存；`conformsToProtocol:` 要遍历协议列表，曾让一次 set 的耗时翻倍。查找仍用调用方传入的 key。
 - 被替换的旧值、被淘汰的节点都在解锁后交给 `HJMemoryCacheReleaseObject`：releaseAsynchronously 时派发到释放队列（主队列或低优先级全局队列），否则在主线程要求下派发到主队列，再否则由调用方的引用在锁外同步释放。不会在锁内释放用户对象。
@@ -203,7 +245,7 @@ HJDiskCache 有同名属性转发。缓存的数据可以重新获取，默认�
 
 - 写入超过 countLimit 时，在同一次加锁内同步淘汰表尾一个节点。
 - 写入超过 costLimit 时，不在写线程里淘汰，而是向串行队列提交一次 `trimToCost:`。用 `_costTrimPending` 合并：已有一个尚未开始的 cost trim 时不再提交；trim 开始时先清标志，trim 期间再次超限的写入会再提交一次。trim 按执行时的限额裁剪。
-- 自动 trim：每 `autoTrimInterval` 秒（定时器在低优先级全局队列上、对 self 弱引用）把 cost、count、age 三项 trim 依次提交到串行队列。三项限额都没设置时直接跳过，不派发也不加锁；定时器继续运行，之后设置的限额仍会生效。
+- 自动 trim：每 `autoTrimInterval` 秒（定时器在低优先级全局队列上、对 self 弱引用）把 cost、count、age 三项 trim 依次提交到串行队列。三项限额都没设置时直接跳过，不派发也不加锁；定时器继续运行，之后设置的限额仍会生效。修改 `autoTrimInterval` 立即开始新的一轮计时，旧的计时按代次作废（HJDiskCache 相同）。
 - 三种 trim 都分批：每次加锁最多摘 32 个表尾节点，批与批之间释放锁，限制单次持锁时间，让读写可以插进来。摘下的节点收集到数组里，最后一次性派发到释放队列。
 - countLimit、costLimit、ageLimit 是 atomic 属性，设置时不加锁；写入和 trim 一律通过 getter 读取（写入在加锁前读），不直接读 ivar。
 - 限额为 0（age 为小于等于 0）时直接清空；`trimToCount:0` 同样等于 `removeAllObjects`。
@@ -212,7 +254,7 @@ HJDiskCache 有同名属性转发。缓存的数据可以重新获取，默认�
 **注意**
 
 - 读取不检查 ageLimit：过期对象在下一次 age trim 之前仍能读到。
-- cost 是调用方给的抽象数值，缓存不理解它的含义。HJCommonCache 用归档后的字节数，图片缓存用位图的 `bytesPerRow × height`。
+- cost 是调用方给的抽象数值，缓存不理解它的含义。HJCommonCache 用归档后的字节数，图片缓存用位图的 `bytesPerRow × height`，动图是所有帧之和（重复出现的同一帧只算一次）。
 
 ### HJDiskCache（HJDiskCache.h / HJDiskCache.m）
 
@@ -227,13 +269,13 @@ HJDiskCache 有同名属性转发。缓存的数据可以重新获取，默认�
 | `initWithPath:storageType:` | 该类型，Mixed 用 20KB |
 | `initWithPath:storageType:inlineThreshold:`（指定初始化方法） | File 的阈值强制为 0，SQLite 为 NSUIntegerMax；Mixed 收到 0 或 NSUIntegerMax 时改用 20KB；非法类型返回 nil |
 
-Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件），小于等于阈值的存进数据库；SQLite 类型从不分配文件名；File 类型阈值为 0，所以每个非空值都有文件名。文件名默认是 key 的 MD5（32 位十六进制）加上 key 的扩展名：只有含 URL 语法字符（`:?#;%` 或空白）的 key 才用 NSURL 解析扩展名，否则直接取 `pathExtension`；扩展名过长时省略。customFileNameBlock 返回非 nil 时用它的结果。
+Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件），小于等于阈值的存进数据库；SQLite 类型从不分配文件名；File 类型阈值为 0，所以每个非空值都有文件名。文件名默认是 key 的 MD5（32 位十六进制）加上 key 的扩展名：只有含 URL 语法字符（`:?#;%` 或空白）的 key 才用 NSURL 解析扩展名，否则直接取 `pathExtension`；摘要使用完整 UTF-8 字节，扩展名过长或含 NUL 时省略。customFileNameBlock 返回非 nil 时用它的结果。
 
-**同一路径只有一个实例。** 全局 `NSMapTable`（key 复制、value 弱引用）按路径登记实例，查找和登记在同一把全局 pthread 互斥锁内完成：两个线程同时为同一路径创建缓存，拿到的是同一个实例，避免两个 HJKVStorage 同时操作一个目录。实例在完全初始化之后才登记，解锁后别的线程马上可以使用它。路径已有实例时，初始化方法返回那个已有实例；如果请求的存储类型或阈值不同，打印一条警告，沿用已有实例的配置。
+**同一路径只有一个实例。** 全局 `NSMapTable`（key 复制、value 弱引用）按目录的真实路径（`realpath`，目录不存在时先创建）登记实例，从查找到登记一直持有该目录自己的互斥锁（`_HJOpeningLock`，用完即删）：两个线程同时为同一路径创建缓存，拿到的是同一个实例，避免两个 HJKVStorage 同时操作一个目录。全局锁只保护这两张表，不在打开存储期间持有，所以一个目录要等对方进程或重建数据库时，不影响打开其他目录。所以末尾斜杠、`/./`、符号链接等不同写法都得到同一个实例。实例始终留在打开时的真实路径上：符号链接改指别处后，再用它打开得到的是新目录的实例；目录被删除或替换后，原路径仍是同一个实例，它在下一次改动时重新打开。公开的 `path` 保持传入的写法。直接创建 HJKVStorage 不经过这张表，需要使用者自己保证一个目录只开一个。实例在完全初始化之后才登记，解锁后别的线程马上可以使用它。路径已有实例时，初始化方法返回那个已有实例；如果请求的存储类型或阈值不同，打印一条警告，沿用已有实例的配置。
 
 **同一路径的多个包装类。** 同一路径上的所有使用者（HJCommonCache、HJImageCache、HJVideoCache、HJResourceCache 的桶、SDWebImage 的磁盘缓存）共享这个对象和它的限额。为了不让它们互相干扰：
 
-- 存储格式只有两种：归档对象（HJCommonCache）和原样数据（其他几个）。包装类创建时用私有方法 `_claimFormat:fileNameBlock:` 声明格式。路径已被另一种格式占用时，后创建的包装类初始化返回 nil 并打印日志：HJCommonCache 会删除它解档不了的原样数据，恒等 block 又会让它存下不是 NSData 的对象。两个原样格式的包装类（例如图片和视频缓存）可以共用一个路径。
+- 存储格式只有两种：归档对象（HJCommonCache）和原样数据（其他几个）。包装类创建时用私有方法 `_claimFormat:fileNameBlock:` 声明格式。路径已被另一种格式占用时，后创建的包装类初始化返回 nil 并打印日志（格式同时记在数据库里，见“值的格式”，所以实例释放或 App 重启后仍然有效）：HJCommonCache 会删除它解档不了的原样数据，恒等 block 又会让它存下不是 NSData 的对象。两个原样格式的包装类（例如图片和视频缓存）可以共用一个路径。
 - 原样格式的包装类读写都走私有方法（`_setValue:filename:...`、`_setFileAtPath:moveFile:filename:...`、`_itemForKey:`），显式传自己的文件名，不经过共享对象的 customArchiveBlock / customUnarchiveBlock / customFileNameBlock。所以别人之后改了这些 block，也不影响它们。第一个原样格式的包装类只在 block 尚未设置时装上恒等 block（和它的文件名 block），保证直接用 `diskCache` 的旧代码照常工作。
 - 限额仍然只有一份：后创建的 HJResourceCache 沿用已打开的桶的限额，限额不同时打印警告。
 - 同一个对象还持有图片、视频缓存的写入顺序表（见 HJImageCache），所以同一路径上的这些包装类按同一个顺序写入。
@@ -246,7 +288,7 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 | costLimit | NSUIntegerMax | 已存值的字节数，64 位；大于等于 INT64_MAX 视为不限，超过 2GB 的值是真实限额 |
 | ageLimit | DBL_MAX | 从最后一次访问算起 |
 | freeDiskSpaceLimit | 0 | 0 表示不检查剩余磁盘空间 |
-| autoTrimInterval | 60 秒 | |
+| autoTrimInterval | 60 秒 | 0、负数、NaN、无穷大：关闭 |
 | errorLogsEnabled | YES | 转发给 HJKVStorage，读写时持实例锁 |
 
 **线程模型**
@@ -254,9 +296,9 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 - 同步接口直接调用 HJKVStorage（它本身线程安全），在调用线程上执行，不经过队列，也不持有缓存级的锁。
 - 异步接口使用一个并发队列 `com.hj.cache.disk`：读（contains、objectForKey、totalCount、totalCost 的 block 版本）用 `dispatch_async`，可以并发；写（set、remove、removeAll、带 block 的 trim）用 `dispatch_barrier_async`，按调用顺序生效，写之后排队的异步读一定能看到结果。
 - 自动 trim 和写后限额 trim 都以普通任务（非 barrier）提交到这个队列，trim 期间读照常进行（存储层分批放锁，见 HJKVStorage 的分批删除）。
-- `removeObjectsForKeys:` 批量删除：交给 HJKVStorage `removeItemForKeys:`，每 256 个 key 一个事务，而不是每个 key 一个事务。顺序语义和逐个调用 `removeObjectForKey:` 相同；异步版本作为 barrier 任务和其他异步写按调用顺序执行，并复制传入的数组。HJCommonCache 没有提供批量版本：它的删除要给每个 key 取写入次序、动内存和代际，批量化只省事务，收益不抵复杂度。
+- `removeObjectsForKeys:` 批量删除：交给 HJKVStorage `removeItemForKeys:`，每 256 个 key 一个事务，而不是每个 key 一个事务。顺序语义和逐个调用 `removeObjectForKey:` 相同；异步版本作为 barrier 任务和其他异步写按调用顺序执行，并复制传入的数组和其中的每个键。HJCommonCache 没有提供批量版本：它的删除要给每个 key 取写入次序、动内存和代际，批量化只省事务，收益不抵复杂度。
 - 实例自身的 pthread 互斥锁只保护 `_limitTrimPending` 和 errorLogsEnabled。
-- 异步 block 对 self 弱引用；缓存被释放后，已排队的 block 里 self 为 nil，调用变成空操作，但回调照常执行。
+- 用户提交的异步操作持有缓存直到回调返回。自动清理的定时任务仍使用弱引用。
 
 **淘汰策略**
 
@@ -267,19 +309,24 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **读写细节**
 
-- `objectForKey:`：读出值后解档。没有自定义解档 block 而解档失败（条目损坏）时删除该条目，避免它永久成为未命中。有扩展数据时，用关联对象挂到解档出的对象上（`+getExtendedDataFromObject:` 读取）。
-- `setObject:forKey:`：对象为 nil 等同删除；对象不遵守 NSCoding、或关联的扩展数据不遵守 NSCoding，则什么也不存。扩展数据与值存在同一行、同一次写入，读取时可以单独取扩展数据而不解档值。
+- `objectForKey:`：读出值后解档。没有自定义解档 block 而解档失败（条目损坏）时删除该条目，避免它永久成为未命中。只在索引仍是刚才读到的那个版本时才删（锁内比较：文件比较文件名和 file_id，库内的值比较内容），解档期间写入的新值不受影响；数据库标记为原样格式时不删。读取成功时设置或清除对象上的扩展数据关联（`+getExtendedDataFromObject:` 读取）。同一对象只保留最后一次关联。
+- `storeObject:forKey:extendedData:` 和 `objectForKey:extendedData:` 直接读写同一版本的值和扩展数据，不访问对象关联。多个键可能解出同一个对象时应使用这组接口。
+- `setObject:forKey:`：对象为 nil 等同删除；对象不遵守 NSCoding 或关联数据不是 NSData 时不写盘。两个异步写入接口都在提交时复制关联的扩展数据。扩展数据与值存在同一行、同一次写入，读取时可以单独取扩展数据而不解档值。
 - `storeObject:forKey:`（返回 BOOL）和 `storeObject:forKey:completion:`（`stored` 参数）与 setObject 相同，但报告结果：归档失败、磁盘写入失败（空间不足、权限、存储未打开）时为 NO；对象为 nil 时报告删除是否成功。setObject 保持不报告，兼容旧代码。
 - `removeAllObjects` 走 HJKVStorage 的重置；带进度的版本逐批删除。
-- 进入后台和 App 即将终止时调用 `flushManifest`。
+- 进入后台和 App 即将终止时调用 `flushManifest`。多进程模式下它在后台线程执行，主线程不等对方进程的锁：进后台时不等待，即将终止时最多等 1 秒。没做完的只是合并 WAL 和写回访问时间，已提交的数据不受影响。
 
-**仅供库内使用的方法**（在 .m 里实现，由其他类通过类扩展声明调用）：`_objectForKey:valueSize:`、`_setObject:forKey:`、`_archivedValueForObject:extendedData:`、`_storeArchivedValue:extendedData:forKey:`（HJCommonCache）；`_extendedDataForKey:`、`_dataFilePathForKey:`、`_storedSizeForKey:`、`_setFileAtPath:moveFile:extendedData:forKey:`（图片、视频缓存）；`_setValue:filename:extendedData:forKey:`、`_setFileAtPath:moveFile:filename:extendedData:forKey:`（资源缓存、SD 桥接，`filename` 是调用方偏好的文件名，只在可用时采用：非空、不超过 255 字符、不以点开头、不含 `/\:`）；`_itemForKey:`、`_updateExtendedData:forKey:`（SD 桥接）；`_readAsync:`、`_writeAsync:`、`_removeAllObjectsNowWithProgressBlock:endBlock:`（HJCommonCache）。`_storedSizeForKey:` 对文件存储的值返回文件本身的大小，对内联值返回索引里的 size。
+**仅供库内使用的方法**（在 .m 里实现，由其他类通过类扩展声明调用）：`_sharedWrapper:kind:`（登记和查找同目录的 HJCommonCache、HJImageCache）、`_objectForKey:valueSize:extendedData:`、`_archiveObject:`（HJCommonCache）、`_customFilenameForKey:size:`、`_storeArchivedValue:extendedData:forKey:filename:`（HJCommonCache 和 SD 桥接；前者会运行 `customFileNameBlock`，要在锁外调用，没有自定义文件名时返回 nil，由后者在真正写盘时生成默认文件名）；`_extendedDataForKey:`、`_dataFilePathForKey:`、`_storedSizeForKey:`、`_setFileAtPath:moveFile:extendedData:forKey:`（图片、视频缓存）；`_setValue:filename:extendedData:forKey:`、`_setFileAtPath:moveFile:filename:extendedData:forKey:`（资源缓存、图片和视频缓存，`filename` 是调用方偏好的文件名，只在可用时采用：非空、不超过 255 字符、不以点开头、不含 `/\:`）；`_itemForKey:`、`_updateExtendedData:forKey:`（SD 桥接）；`_readAsync:`、`_writeAsync:`、`_removeAllObjectsNowWithProgressBlock:endBlock:`（HJCommonCache）。`_storedSizeForKey:` 对文件存储的值返回文件本身的大小，对内联值返回索引里的 size。
 
 ### HJCommonCache（HJCommonCache.h / HJCommonCache.m）
 
 **职责。** 两级缓存：读时先查内存，未命中再查磁盘并回填内存；写时两级都写。`initWithName:` 的路径是 Caches/&lt;name&gt;；`initWithPath:` 的内联阈值是 20KB；`name` 取路径最后一段。内部的 HJMemoryCache 用默认配置（不限数量和大小）。
 
-**内存成本。** 内存条目的 cost 是归档后的字节数，所以 `memoryCache.costLimit` 按磁盘上的大小限制内存。同步 set 先归档（磁盘写入反正需要），再以这个大小写内存；异步 set 先以 cost 0 写内存，并给这个内存条目打上本次写入的 token（`_setObject:forKey:cost:writeToken:`）；归档存盘后，只有内存里仍是带这个 token 的条目，才把 cost 改成归档大小（`_finalizeCost:forKey:writeToken:`，在 HJMemoryCache 的锁内，不重新插入、不替换值、不改变 LRU 顺序，超出 costLimit 时照常排一次 trim）。这期间该 key 被再次 set（token 被替换）、删除或淘汰，都不再改它；同一分片里其他 key 的写入不影响它。存盘失败（如无法归档）时 cost 保持 0。这两个方法声明在私有头文件 HJCache/PrivateHeaders/HJMemoryCache+Private.h（在 HJCache/Core 之外：SwiftPM 会把 Core 下所有头文件公开，也不允许伞头文件旁有子目录；podspec 中是 private header；源码按文件名 import，Package.swift 的 HJCache target 用 `headerSearchPath("../PrivateHeaders")` 找到它，CocoaPods 把它放进 pod 的私有头文件目录）。对象不能归档时，内存里仍有它，磁盘不变。
+**同目录复用。** HJDiskCache 每个目录只有一个实例，它用弱引用表登记该目录存活的 HJCommonCache 和 HJImageCache（`_sharedWrapper:kind:`，由磁盘缓存的锁保护）。初始化完成后才登记；已有实例时返回它，同目录的调用者共享内存、配置、写入顺序和清空纪元。已有实例不是所请求的类时返回 nil 并打印日志：否则子类的 init 会在缺少其方法和实例变量的对象上继续执行。HJVideoCache 没有内存缓存，HJResourceCache 要求每个目录只用一个实例，两者不登记。
+
+**扩展数据随内存条目保存。** 内存节点有 `_extendedData` 字段，与值在同一把锁内写入和读取。`storeObject:forKey:extendedData:` 和 `objectForKey:extendedData:` 不访问对象关联；普通写入在调用时取一次关联数据，内存和磁盘用同一份；普通读取从磁盘回填时，把该条目的扩展数据写入内存节点，并照旧设置或清除对象关联。没有扩展数据时不写这个字段，避免多余的引用计数操作。
+
+**内存成本。** 内存条目的 cost 是归档后的字节数，所以 `memoryCache.costLimit` 按磁盘上的大小限制内存。同步和异步 set 都在归档前登记写入顺序，先以 cost 0 写内存，并给这个内存条目打上本次写入的 token（`_setObject:forKey:cost:writeToken:`）；同步写在归档成功后、异步写在落盘成功后检查 token，只有内存里仍是带这个 token 的条目，才把 cost 改成归档大小（`_finalizeCost:forKey:writeToken:`，在 HJMemoryCache 的锁内，不重新插入、不替换值、不改变 LRU 顺序，超出 costLimit 时照常排一次 trim）。这期间该 key 被再次 set（token 被替换）、删除或淘汰，都不再改它；同一分片里其他 key 的写入不影响它。归档失败时 cost 保持 0。这两个方法声明在私有头文件 HJCache/PrivateHeaders/HJMemoryCache+Private.h（在 HJCache/Core 之外：SwiftPM 会把 Core 下所有头文件公开，也不允许伞头文件旁有子目录；podspec 中是 private header；源码按文件名 import，Package.swift 的 HJCache target 用 `headerSearchPath("../PrivateHeaders")` 找到它，CocoaPods 把它放进 pod 的私有头文件目录）。对象不能归档时，内存里仍有它，磁盘不变。
 
 **内存与磁盘的一致性（写代际与分片快照）。** 问题：内存未命中时读磁盘再回填，如果同一个 key 的 set 或 remove 恰好在读磁盘期间执行，读者会把旧值放回内存，覆盖写者的结果。做法：
 
@@ -288,12 +335,16 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 - 读者读磁盘前取快照：当时 writers 为 0 才有效，并记下 generation。读完后在分片锁内检查 generation 未变、内存里也没有这个 key（`containsObjectForKey:` 不改变 LRU 顺序），才回填内存。检查和回填在同一把锁内，不会和写入的开始交错。
 - 只要可能有写入重叠，读者就只返回读到的值、不缓存。同一分片里其他 key 的写入也可能让一次回填作废，代价只是之后多读一次磁盘。
 
-**写入顺序（每 key 序号与 removeAll 纪元）。** 同步写在调用线程上改磁盘，异步写稍后在磁盘队列上改。若不处理，先请求的异步写可能晚于后请求的同步写落盘（内存是新值、磁盘是旧值），先请求的异步 removeAll 也可能抹掉后来的同步写。规则是最后请求的写入在两层都胜出：
+**可变键。** 普通缓存、磁盘缓存、图片和视频缓存、资源缓存及 SDWebImage 桥接层在提交异步请求时复制字符串键。调用方随后修改原字符串时，内存、磁盘、回调和写入登记仍使用提交时的键。图片、视频、资源缓存和桥接层的异步写入同样复制 `imageData`、`videoData`、`extendedData`、`mimeType` 和文件路径（不可变对象只是 retain；可变的大数据在调用线程多一次内存拷贝）。
 
-- 每 key 序号：每次写入在分片锁内领取序号，并在同一临界区内修改内存，所以内存按请求顺序变化。正在写入的 key 在分片的表里有一个 `_HJCommonCacheKeyWrite`（一把 pthread 互斥锁、最新序号 latest、使用者计数 users），用完即删。磁盘修改在这把每 key 互斥锁下执行；如果这期间同一 key 有更新的写入请求（latest 已不是自己的序号），就跳过磁盘修改，由更新的那次写入负责。
-- removeAll 纪元：removeAll 在清空内存之前递增 `_epoch`。key 的磁盘修改如果发现纪元已变（之后请求过 removeAll），就跳过。key 的磁盘修改持 `_diskLock`（pthread 读写锁）的读锁，removeAll 的磁盘清空持写锁，所以飞行中的旧 key 写入不会在清空之后落盘。
-- 排在异步 removeAll 之后的同步写：`_queuedClears` 记录尚未完成的异步 removeAll 数量。同步写发现它大于 0 时，把磁盘修改放到磁盘队列上、排在 removeAll 之后，调用立即返回而不等待（等待可能和在这个队列上运行的回调死锁）。
-- 用户代码不在任何锁内运行：回调都在锁释放之后调用；异步 set 的归档（可能调用 customArchiveBlock）也在锁外。
+**写入顺序（每 key 序号与 removeAll 纪元）。** 同步写在调用线程上改磁盘，异步写稍后在磁盘队列上改。若不处理，先请求的异步写可能晚于后请求的同步写落盘（内存是新值、磁盘是旧值），先请求的异步 removeAll 也可能抹掉后来的同步写。规则是内存按请求顺序变化，磁盘保留最后一次成功的修改：
+
+- 每 key 在分片锁内领取序号、修改内存并登记待执行的磁盘修改。被替换或淘汰的对象在分片锁释放后，按内存缓存的释放配置处理。磁盘修改在每 key 互斥锁下执行，成功后记录序号（landed）。已有更晚的修改落盘时，跳过较早的修改。普通异步写入遇到同 key 更晚的待执行修改时，以候选形式暂存。后续写入失败后，在同一个 removeAll 纪元内从新到旧尝试可执行的候选，直到成功。每个 key 的候选最多保留 8 MB 归档数据（`kHJKeptBytesPerKey`），一个缓存的所有 key 合计最多 32 MB（`kHJKeptBytesPerCache`）：任一项会超过时，当前这次立即写盘，成功后更早的候选随即释放；失败时只丢掉它自己的数据，回调仍等最终结果。磁盘队列上的每次异步写入有自己的自动释放池，归档数据不会积压到队列空闲时才释放（`testB42`、`testB43`）。候选自身、更新的修改或清空操作成功取代它时回调 YES，否则回调 NO。成功的异步写入在回调前更新仍在内存中的同一条目的成本，并结束对应的写入登记。同步写入和 SDWebImage 桥接写入在各自的磁盘轮次处理。桥接层此后清除待处理标记并派发完成回调，排在该轮次之后的磁盘查询可读取相应结果。
+- 清空时按固定顺序锁住全部分片，更新 `_epoch` 和分片代际，按需分离旧内存条目。异步清空在解锁前提交磁盘 barrier，同步清空先取磁盘写锁，再锁分片，释放分片锁后执行磁盘清空。两条路径都在调用线程释放相关锁后才处理旧对象，析构函数中发起的新写入排在清空之后。旧纪元的写入会跳过磁盘修改。
+- 同步读（contains、objectForKey）未命中内存时，先看有没有未完成的删除：这个键的删除还没结束，或者有排队的清空，就直接按未命中返回，不读磁盘上即将删除的旧值。删除失败时，结束后又能读到。
+- `_queuedClears` 记录未完成的异步清空。此时同步 set 和 remove 将磁盘修改排在清空之后并立即返回。`storeObject:forKey:` 会等待磁盘结果，在磁盘队列内调用时则排队并返回 NO，避免等待自身。
+- 完成回调在解锁后调用。普通写入和 SDWebImage 桥接写入先登记写入顺序，再在锁外运行 `customFileNameBlock`；默认文件名不涉及用户代码，写盘时才生成，被合并掉的写入不用计算。若普通缓存的归档回调或文件名回调同步删除同一键或清空缓存，原写入会在取得锁后核对序号和纪元，跳过已被取代的修改。
+- 自定义归档回调返回后，缓存复制归档字节和扩展数据。合并写入的候选按这份快照计算大小并执行回退，后续归档可以复用可变缓冲区。
 
 **并发读合并。** `objectForKey:withBlock:` 未命中内存时，同一个 key、同一快照（期间该分片没有写入开始、也没有写入进行中）的并发异步读共用一次磁盘读取和一次解档：后来的请求把 block 加进 `_pendingReads` 里正在进行的那次读取（由 `os_unfair_lock _readsLock` 保护）。所有 block 拿到同一个对象，第一个在读磁盘的线程上调用，其余派发到全局队列。快照无效时不登记、不合并，只回调自己的 block。
 
@@ -322,8 +373,8 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **配置**
 
-- 内存：12 小时过期，内存警告和进入后台时清空，不限数量；成本上限 `min(物理内存 / 8, 256MB)`（和 HJResourceCache 的图片内存缓存一样；以前不限）。cost 为 `bytesPerRow × height`（至少 1）。
-- 磁盘：`initWithPath:` 创建的 HJDiskCache（Mixed，20KB）；归档和解档 block 都是恒等函数（不经 NSKeyedArchiver），文件名为“安全的 key”加 `.jpg`。key 不超过 200 字节、不以点开头、不含 `/\:` 时直接用作文件名，否则用其 SHA-256 十六进制串。
+- 内存：12 小时过期，内存警告和进入后台时清空，不限数量；成本上限 `min(物理内存 / 8, 256MB)`（和 HJResourceCache 的图片内存缓存一样；以前不限）。cost 为 `bytesPerRow × height`（至少 1），动图是所有帧之和（`_HJImageCodecCost`，HJResourceCache 也用）。
+- 磁盘：`initWithPath:` 创建的 HJDiskCache（Mixed，20KB）；归档和解档 block 都是恒等函数（不经 NSKeyedArchiver），文件名为“安全的 key”加 `.jpg`。key 不超过 200 字节、不以点开头、不含 `/\:` 和 NUL 时直接用作文件名，否则对完整 UTF-8 字节计算 SHA-256。图片、视频、资源缓存共用这一规则。
 
 **存储格式**
 
@@ -335,11 +386,12 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **解码**
 
-- 用 ImageIO 解码第一帧，支持 ImageIO 能读的格式（JPEG、PNG、GIF、APNG、HEIC，iOS 14+ 的 WebP 等）。
+- 用 ImageIO 解码第一帧，支持 ImageIO 能读的格式（JPEG、PNG、GIF、APNG、HEIC、WebP 等）。
 - `maxPixelSize` 为 0（默认）时按原尺寸解码：读取 EXIF 方向，并把图片重绘进一张适合 GPU 的位图（BGRA、32 位主机字节序），让解码发生在调用线程而不是首次绘制时。颜色空间保留图片自己的普通 RGB 空间（Display P3 照片仍是广色域）；扩展范围的广色域空间改用 Display P3；其他情况用 DeviceRGB；创建位图失败时退回 DeviceRGB 再试。
 - `maxPixelSize` 大于 0 时用 `CGImageSourceCreateThumbnailAtIndex` 边解码边降采样，不会生成原尺寸位图；EXIF 方向应用到像素上，结果的方向为 Up；小图不放大。`setImage:` 放进内存的图片不受影响。
+- 从磁盘读出的图片用屏幕的 scale，不是存入时的 scale，所以点尺寸可能与内存里的不同（头文件和 README 有说明）。没有改成保存 scale：现有 App 的布局依赖磁盘读出的尺寸，扩展数据的格式也要跟着变。
 - 屏幕 scale 只读一次：初始化时在主线程读取并原子保存；在那之前就要解码的话，当场读一次。
-- 试过但没有采用的单次解码（2026-12，数据见 docs/benchmarks/image-video-resource-2026-12-10.md）：原尺寸的 `CGImageSourceCreateThumbnailAtIndex` 峰值 137MB（重绘方案 91MB）；`CGImageSourceCreateImageAtIndex` + `ShouldCacheImmediately` 峰值 62～74MB，但返回 RGBX（字节序不是主机序），首次绘制 64ms（重绘后 17ms），并在绘制时再缓存一份转换后的位图。测试 `testFullSizeDecodesAreDisplayReady`、`testFullSizeDecodeKeepsThePixels` 固定了当前输出的格式和像素。
+- 试过但没有采用的单次解码（2026-12）：原尺寸的 `CGImageSourceCreateThumbnailAtIndex` 峰值 137MB（重绘方案 91MB）；`CGImageSourceCreateImageAtIndex` + `ShouldCacheImmediately` 峰值 62～74MB，但返回 RGBX（字节序不是主机序），首次绘制 64ms（重绘后 17ms），并在绘制时再缓存一份转换后的位图。测试 `testFullSizeDecodesAreDisplayReady`、`testFullSizeDecodeKeepsThePixels` 固定了当前输出的格式和像素。
 
 **编解码队列**（"Codec queue"）
 
@@ -353,15 +405,16 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **接口行为**
 
-- `setImage:...withType:`：Memory 位同步写内存（立即可读）；Disk 位在调用时取得写入次序，再派发到编解码队列上编码；编码完成后，只有在这期间没有同一 key 的更晚写入、删除或 removeAll 时才写磁盘。block 在磁盘写完（或被跳过）后在全局队列上调用。`completion:(BOOL stored)` 版本同时报告结果：没有图片（nil、路径读不出）、编码失败、磁盘写入失败（空间不足、权限、存储未打开）为 NO；只写内存、或被更晚的写入/删除/removeAll 取代而跳过的写入为 YES（不是失败）。每次调用都恰好回调一次：withBlock: 版本以前在 nil 图片、只写内存、缓存已释放时不调用 block，现在也会调用。
-- 写入次序（HJDiskCache.m 里的 `_HJDiskWriteOrder`）：每个 key 一个序号和互斥锁，加一个 removeAll 纪元和读写锁。`removeImageForKey:` 和 `removeAllImages` 也是同步地按这个次序执行。编码仍然并发、不在调用线程上，只是落盘时比较序号。
+- `setImage:...withType:`：Memory 位同步写内存（立即可读）；Disk 位在调用时取得写入次序，再派发到编解码队列上编码；编码完成后，只有在这期间没有同一 key 的更晚写入、删除已经落盘、也没有 removeAll 时才写磁盘。block 在磁盘写完（或被跳过）后在全局队列上调用。`completion:(BOOL stored)` 版本同时报告结果：没有图片（nil、路径读不出）、编码失败、磁盘写入失败（空间不足、权限、存储未打开）为 NO；只写内存、或被更晚的写入/删除/removeAll 取代而跳过的写入为 YES（不是失败）。每次调用都恰好回调一次：withBlock: 版本以前在 nil 图片、只写内存、缓存已释放时不调用 block，现在也会调用。
+- 写入次序（HJDiskCache.m 里的 `_HJDiskWriteOrder`）：每个 key 一个序号和互斥锁，加一个 removeAll 纪元和读写锁。`removeImageForKey:` 和 `removeAllImages` 也是同步地按这个次序执行。编码仍然并发、不在调用线程上，只是落盘时比较序号：比它晚的写入已经成功改过磁盘才跳过；更晚的写入还没完成时不跳过，因为它可能失败，成功时会再覆盖一次。失败的写入不占次序，更早的、仍在等待的写入照常落盘。
 - `getImageForKey:withType:` 同步执行：先查内存，再读磁盘并解码，类型包含 Memory 时回填内存。`getImageForKey:withType:withBlock:` 在编解码队列上执行（同 key 的并发读会合并），回调在主线程。
 - `getPathForKey:` 只在图片存为文件时返回路径；小于等于 20KB 的图片在数据库里，返回 nil。`getFileNameForKey:` 只是按规则算出文件名，不表示文件存在。`getFileSizeForKey:` 对文件和内联值都适用。
 
 **注意**
 
-- 同一个 key 的多次写入以最后发起的为准；在编码完成前调用的同步删除或 removeAll 也会胜出（更早的写入被丢弃）。
-- 编码失败（数据为 nil）时删除该 key，和以前一样。
+- 同一个 key 的多次写入以最后发起且成功的为准；在编码完成前调用的同步删除或 removeAll 也会胜出（更早的写入被丢弃）。
+- 编码失败（数据为 nil）或磁盘写入失败时，磁盘上什么都不改变：已存的图片和更早的、仍在编码的写入都保留（以前编码失败会删除该 key）。新图若也写了内存，内存清掉后读到的是旧图。
+- 从内存里换下、删除或淘汰的图片在锁外释放（`releaseAfter:`）：关掉 `releaseAsynchronously` 时，它的析构可能执行使用者代码并再次写入缓存。HJImageCache 的内存修改和磁盘次序在同一个分片锁内取得，所以同 key 并发写入后内存和磁盘是同一张图；旧图片最后才释放，析构里的写入排在当前操作之后。`removeAllImages` 先取得磁盘写锁（等进行中的磁盘写入结束），再锁住全部回填分片，切换纪元并分离旧内存条目，随后释放分片锁，清空磁盘。等待磁盘和清空磁盘时都不持分片锁，所以主线程上的 `setImage:` 不会被它们卡住。此时新写入可以更新内存，落盘则要等清空完成。HJResourceCache 的 `_orderLock` 同样不在持锁时释放图片。
 - 读磁盘后回填内存有代际保护（HJImageCache.m 里的 `_HJMemoryFillGuard`，HJResourceCache 也用它）：64 个分片，每个分片有 generation 和进行中写入数。内存 set、磁盘写入（从调用到磁盘改完或被丢弃）、删除、removeAll 开始和结束时各把 generation 加一，期间计为进行中。读者在读磁盘前取快照，解码后在分片锁内检查 generation 未变、内存里也没有这个 key，才回填；否则只返回读到的图、不缓存。读盘、解码时不持锁。代价：同一分片里其他 key 的写入也会让一次回填作废，只是之后多读一次磁盘。
 - 直接操作 `memoryCache` 属性不经过这个保护。
 - `setImageWithPath:` 用 `imageWithContentsOfFile:` 读入后按 UIImage 存储，同样会重新编码（传入的 `imageData` 是这张图的数据时除外，见存储格式）。
@@ -372,7 +425,7 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **写入**（在调用时取得写入次序，规则同图片缓存；之后在默认优先级的全局队列上异步执行；`withType:` 参数被忽略，总是只存磁盘）
 
-- `setVideo:...`（PHAsset）：先用 `PHImageManager` 请求播放项（允许网络），按 `assetStorage` 生成文件（"Asset to file"，`_HJVideoFileForAsset`，HJResourceCache 也用）。默认以中等质量导出为 MP4 到 `NSTemporaryDirectory()` 下的临时文件（不导出到缓存目录，缓存里永远看不到写了一半的文件），再移动入库，不读回、不重写。导出失败时退回资源的原始文件 URL（只接受 file URL；慢动作、编辑过的视频是 AVComposition，没有 URL），以复制方式入库；都失败时删除该 key。导出状态为完成、失败或取消都会回调。
+- `setVideo:...`（PHAsset）：先用 `PHImageManager` 请求播放项（允许网络），按 `assetStorage` 生成文件（"Asset to file"，`_HJVideoFileForAsset`，HJResourceCache 也用）。默认以中等质量导出为 MP4 到 `NSTemporaryDirectory()` 下的临时文件（不导出到缓存目录，缓存里永远看不到写了一半的文件），再移动入库，不读回、不重写。导出失败时退回资源的原始文件 URL（只接受 file URL；慢动作、编辑过的视频是 AVComposition，没有 URL），以复制方式入库；都失败时（例如资源在 iCloud、设备离线）回调 NO，什么都不改变：已存的视频和更早的、仍在导出的写入都保留（以前会删除该 key）。导出状态为完成、失败或取消都会回调。
 - `setVideoWithPath:`：路径是已存在的文件时，以复制（APFS 上是 clone）方式入库，字节不经过内存；否则当作 assets-library URL 字符串，用已废弃的 `fetchAssetsWithALAssetURLs:` 取得资源再导出。
 - 传入的 `videoData` 归档后作为扩展数据，`getVideoDataForKey:` 只读并解档这份数据，不读视频文件。
 
@@ -391,7 +444,7 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 **注意**
 
 - `completion:(BOOL stored)` 版本报告结果：没有可存的内容（nil 视频或路径、assets-library URL 找不到资源、导出和原始文件都不可用）或磁盘写入失败为 NO；被更晚的写入、删除或 removeAll 取代为 YES。回调在全局队列上、恰好一次；withBlock: 版本包装它，所以以前不调用 block 的失败情况（找不到资源、导出失败、缓存已释放）现在也会调用。
-- 与图片缓存一样，最后发起的写入、删除或 removeAll 胜出；被更晚的操作取代的导出，临时文件会被删除，不会入库。
+- 与图片缓存一样，最后发起且成功的写入、删除或 removeAll 胜出；被更晚的操作取代的导出，临时文件会被删除，不会入库。
 
 ### HJResourceCache（HJResourceCache.h / HJResourceCache.m）
 
@@ -408,21 +461,23 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 `HJResourceBucketConfiguration` 的默认值：Mixed、内联阈值 20KB、不限数量、100MB、7 天、freeDiskSpaceLimit 0（不按剩余空间清理）。每个桶独立检查 freeDiskSpaceLimit：剩余空间不足时，桶会从自己身上删掉全部差额。以前每个桶都继承 500MB，空间不足时四个桶各删一份差额，最多删掉所需的 4 倍（比差额小的桶会被清空）。需要时只给一个桶（例如视频桶）设置；系统在空间不足时也会清理 Caches/。
 
-**图片内存缓存。** `imageMemoryCache` 的 costLimit 为 `min(物理内存 / 8, 256MB)`，12 小时过期，内存警告和进入后台时清空，cost 为位图字节数。
+**图片内存缓存。** `imageMemoryCache` 的 costLimit 为 `min(物理内存 / 8, 256MB)`，12 小时过期，内存警告和进入后台时清空，cost 为位图字节数（动图算所有帧）。从创建起就按多进程的方式跟踪修改（`followChanges:`），与 `multiProcess` 无关：图片桶可能已被本进程的另一个缓存以多进程模式打开，若到打开桶时才开始跟踪，会清空内存，刚存入的图片会短暂读不到。
 
 **类型注册**
 
-- `registerType:configuration:` 可以新增类型，或替换内置类型的配置，配置会被复制。
-- 只能在第一次使用之前注册：任何读或写都会打开某个桶（`_diskForType:`），同时把 `_used` 置为 YES，之后注册一律返回 NO。这样一次读写不会跨越两套配置。
+- `registerType:configuration:` 可以新增类型，或替换内置类型的配置，注册时复制类型名和配置，包括 `contentTypes` 数组中的每个字符串。停用名单 `_refused` 也保存类型名副本。目录名相同（不区分大小写）的类型不能注册；目录名不同但实际指向同一目录（符号链接）的，打开桶时按设备号和 inode 判断，后注册的那个不使用：读未命中、写失败，并打印日志。已打开的桶的符号链接之后被改指，按链接现在的指向就看不出来了，所以新桶打开后还要看拿到的 `HJDiskCache` 实例是否已被另一个桶使用，是就同样不使用。
+- 只能在第一次使用之前注册：任何读或写都会打开某个桶（`_diskForType:`），同时把 `_used` 置为 YES；异步读写、移动和删除在提交时就置（`_closeRegistration`），不等后台执行。之后注册一律返回 NO。这样一次读写不会跨越两套配置。
 - 配置无效时拒绝：目录名为空、是 `.` 或 `..`、含 `/`；存储类型为 SQLite（会把每个文件都读进内存）。两个类型的目录名大小写不敏感地相同时也拒绝（会共用一个数据库）。
 - 桶在第一次用到时才打开。读操作以 `create:NO` 打开：桶目录不存在就返回 nil，不会为一次读创建空数据库。
+
+- `setData` 和 `setFileAtPath` 在提交时复制显式类型名。调用方随后修改原字符串时，写入和完成回调仍使用提交时的类型。
 
 **类型识别**（`_resolveType:`）
 
 1. 调用方显式指定的类型（未注册的类型返回 nil，写入失败）。
 2. 各类型的 `headerMatcher`（检查最多前 64 字节），注册类型先于内置类型。
 3. 内置文件头签名：JPEG、PNG、GIF、WebP、TIFF、BMP 为图片；RIFF 的 WAVE、AVI；ISO 基础媒体文件（ftyp）按 major brand 和兼容 brand 区分 HEIC/AVIF 图片、M4A 音频和 MP4/MOV/M4V/3GP 视频；Matroska/WebM 视频；FLAC、Ogg、ID3/MP3、AMR、ADTS AAC、MPEG 音频帧。PDF 和 ZIP 只用于推断扩展名，不决定类型。
-4. MIME 类型对应的 UTI，再到文件扩展名对应的 UTI，与各类型的 contentTypes 做一致性检查（`UTTypeConformsTo`，用 C API，因为 UTType 需要 iOS 14）。MIME 先去掉分号之后的参数、去空白并转小写；`dyn.` 开头的动态 UTI 视为未知。
+4. MIME 类型对应的 UTI，再到文件扩展名对应的 UTI，与各类型的 contentTypes 做一致性检查（`UTType` 的 `conformsToType:`）。MIME 先去掉分号之后的参数、去空白并转小写；`dyn.` 开头的动态 UTI 视为未知。
 5. 对数据（不是文件）再试一次 ImageIO：能解码的归为图片（例如 ICO、RAW 等没有内置签名的格式）。
 6. 最后归为 Other。
 
@@ -430,31 +485,33 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **线程模型**
 
-- 一把 pthread 互斥锁保护类型表、配置表、已打开的桶和 `_used`。
-- 一个串行队列 `com.hj.cache.resource`：`setData:`、`setFileAtPath:`、`setImage:` 的磁盘写入和 `setAsset:` 在 Photos 回调之后的存储都在这里异步执行，按入队顺序进行，完成回调在主线程。`setImage:` 的编码不在这里（见下）。
-- `moveKey:`、`removeResourceForKey:type:`、`removeAllResourcesOfType:` 用 `dispatch_sync` 在这个队列上同步执行，会等待之前排队的写入完成；已经在队列上时直接执行（用 queue-specific 识别，避免死锁）。
+- 一把 pthread 互斥锁保护类型表、配置表和已打开的桶；`_used` 是原子变量，提交请求时不必等待正在打开的桶。
+- 一个串行队列 `com.hj.cache.resource`：`setData:`、`setFileAtPath:`、`setImage:` 的磁盘写入和 `setAsset:` 的登记和落盘都在这里异步执行，按入队顺序进行，完成回调在主线程。`setImage:` 的编码不在这里（见下）。
+- `moveKey:`、`removeResourceForKey:type:`、`removeAllResourcesOfType:` 用 `dispatch_sync` 在这个队列上同步执行，会等待之前排队的写入完成；已经在队列上时直接执行（用 queue-specific 识别，避免死锁）。它们只清除比自己早的内存图片：在等待期间由其他线程的 `setImage:` 放进内存的图，次序在后，予以保留（`_turn` 是队列上最近轮到的写入的序号；清空时由 `_removeAllObjectsExceptForKeys:` 一步完成，读取不会中途落空）。
 - 读接口（`imageForKey:`、`dataForKey:type:`、`fileURLForKey:type:` 等）不经过队列，直接读对应的桶。
 
 **写入与一致性**
 
 - `setData:` 先复制数据再入队。`setFileAtPath:` 读文件头识别类型，以复制（clone）方式入库，只有小于等于内联阈值的值才读进内存。
-- `setImage:` 立即写内存，然后在队列上取得次序（"Image encoding"）：在 `_encodingImages` 里放入这个 key 的令牌，到编解码队列上编码，编完再回到队列上写磁盘，前提是令牌还在。之后对这个 key 图片的任何改动（写入图片桶、删除、移出图片桶、removeAll）在队列上执行时都会拿走令牌，所以不论它在编码结束前还是后执行，更晚的改动都胜出。这样 `dispatch_sync` 的删除只等磁盘操作，不等排在前面的编码。`detectsOpaqueImages` 同 HJImageCache。`setImage:forKey:completion:` 报告结果（主线程，与其他写入一致）：编码失败或磁盘写入失败为 NO；被更晚的改动取代为 YES。`setData:`、`setFileAtPath:`、`setAsset:` 的 success 本来就是磁盘写入的结果。
+- `setImage:` 立即写内存，然后在队列上取得次序：在图片桶这个 key 的待写列表末尾登记（"Pending writes"），到编解码队列上编码，编完再回到队列上写磁盘，前提是它还在列表里。之后对这个 key 图片的改动（写入图片桶、删除、移出图片桶、removeAll）成功后，会取消比它早的待写，所以不论它在编码结束前还是后执行，更晚的改动都胜出。失败的写入只移除自己：更早的、仍在等待的写入照常落盘。这样 `dispatch_sync` 的删除只等磁盘操作，不等排在前面的编码。`detectsOpaqueImages` 同 HJImageCache。`setImage:forKey:completion:` 报告结果（主线程，与其他写入一致）：编码失败或磁盘写入失败为 NO；被更晚的改动取代为 YES。`setData:`、`setFileAtPath:` 的 success 是磁盘写入的结果。
 - `imageForKey:completion:` 在编解码队列上执行，同 key 的并发读合并（规则同图片缓存）。
-- `setAsset:`：图片资源取原始数据（iOS 13+ 用 `requestImageDataAndOrientationForAsset:`）存入图片桶；视频资源按 `videoAssetStorage` 生成文件（同 HJVideoCache，默认中等质量 MP4），临时文件移动入库，资源自己的文件复制入库，扩展名用实际容器的（mp4、mov，以前固定 mp4）；都不行时复制原始文件；其他媒体类型直接失败。
-- 写入图片桶时，先删除内存里的这个 key 再写磁盘。`imageForKey:` 的回填用与 HJImageCache 相同的代际保护：`setImage:`（从调用到磁盘写完）、写入图片桶、删除、removeAll、移出图片桶都计为写入，与之重叠的读不会把旧图放回内存。
+- `setAsset:`：图片资源取原始数据（`requestImageDataAndOrientationForAsset:`）存入图片桶；视频资源按 `videoAssetStorage` 生成文件（同 HJVideoCache，默认中等质量 MP4），临时文件移动入库，资源自己的文件复制入库，扩展名用实际容器的（mp4、mov，以前固定 mp4）；都不行时复制原始文件；其他媒体类型直接失败。
+- 写入图片桶时，落盘成功后才删除内存里的这个 key：写入失败时原图仍可读（它可能只在内存里）。每次写入在调用时取得序号，与内存写入、入队在同一把锁内完成（"Order of the calls"），所以比这次写入更晚的 `setImage:` 放进内存的图不会被删掉。`imageForKey:` 的回填用与 HJImageCache 相同的代际保护：`setImage:`（从调用到磁盘写完）、写入图片桶、删除、removeAll、移出图片桶都计为写入，与之重叠的读不会把旧图放回内存。
 - 同一个 key 可以在每种类型下各存一份；`typesForKey:` 按注册顺序列出它所在的类型。
-- `moveKey:fromType:toType:` 把存错类型的资源移到另一个桶：文件存储的值以复制方式写入目标桶，内联值读出后写入，扩展数据一并带上，成功后才删除源条目。
+- `moveKey:fromType:toType:` 把存错类型的资源移到另一个桶：由 `HJKVStorage` 的 `_takeItemForKey:copy:` 取出同一版本的值和扩展数据（文件先克隆到 tmp/，再移入目标桶），写入目标桶后，只在源条目自读取以来没有被写过时才删除它。判断方式与带进度的清空相同：任何写入都会把 key 移出登记的快照，内容相同的重写也算。源条目期间被改写或删除失败时返回 NO：两边都有这个资源，源桶的内存图片和待写都不动，再调用一次即可完成移动。
 
 **注意**
 
 - 同一路径请使用一个实例：两个实例共用磁盘缓存（HJDiskCache 每路径一个实例），但不共用图片内存缓存；后打开的实例沿用先打开的桶的限额。
 - 桶目录已被 HJCommonCache 占用时（归档格式），这个桶不可用：`diskCacheForType:` 返回 nil，读写失败，日志只打印一次。
-- `setAsset:` 的入队时间是 Photos 回调的时间，不是调用的时间，因此它与之后调用的其他写入之间没有顺序保证。
+- `setAsset:` 在调用时登记到同一个待写列表，规则与 `setImage:` 相同。取资源或写入失败时磁盘上原有的内容和更早的待写都保留。它落盘时如果内存里已有更晚的 `setImage:` 的图，不会把那张图移出内存。资源成功获取但写入已被取代时回调 YES，临时导出文件照常清理。
 - `dataForKey:type:` 对视频会读整个文件，应优先用 `fileURLForKey:type:`。
 
 ## SDBridge
 
 接入方式：把一个 HJCommonCache 实例设为 `SDWebImageManager` 的 imageCache；或者在 `SDImageCacheConfig` 里把 diskCacheClass 设为 HJDiskCache、memoryCacheClass 设为 HJMemoryCache，让 SDImageCache 使用它们。
+
+**多进程。** 第一种接法可以和其他进程共用目录：用 `multiProcess:YES` 创建 HJCommonCache 即可，桥接的查询和写入走同一套按 key 的修改计数，对方改过的图片不会再从内存返回。第二种接法不行：SDImageCache 用 `initWithCachePath:config:` 创建 HJDiskCache，总是默认模式。示例见 `Example-Swift/HJCacheDemoShared/SDWebImageWork.swift`。
 
 **存储格式（三个分类共同遵守）。** 图片数据原样存储，不归档；旧版本桥接归档过的条目（以 `bplist00` 开头、解档后是 NSData）读取时自动解包，其他数据视为图片数据本身。因此经桥接写入的 key 只能经桥接读取：HJCommonCache / HJDiskCache 自己的 `objectForKey:` 期望归档对象，遇到无法解档的条目会将其删除。建议为 SDWebImage 单独使用一个缓存实例和路径。
 
@@ -487,13 +544,14 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **读写一致性。**
 
-- store、remove 是 HJCommonCache 的有序写入：调用时取得序号和 removeAll 纪元并修改内存，磁盘修改在 barrier 里执行，期间如果 HJCommonCache 自己发起了同一 key 的更晚写入，或发生了 removeAll，就跳过。桥接自己的写入之间不互相作废，因为它们本来就按调用顺序落盘。只写内存的 store / remove 只用分片代际（`_beginWriteForKey:` / `_endWriteForKey:`），不取序号，不会作废还在路上的磁盘写入。
+- 桥接的 store 和 remove 与 HJCommonCache 共用写入序号和 removeAll 纪元。磁盘修改在 barrier 内执行，规则同上，只有一点不同：桥接自己的写入之间不互相代替（它们本来就按调用顺序落盘），只有 HJCommonCache 自己更晚的写入才代替桥接的写入。清空已使纪元失效时跳过。只写内存的操作使用分片代际，磁盘写入仍可继续。
 - clear（包含磁盘）是 HJCommonCache 的异步 removeAll：调用时纪元加一、计入 `_queuedClears`，并立即把清空作为 barrier 排进磁盘队列（在 `_diskLock` 写锁内执行）。之后发起的写入，无论是桥接的还是 HJCommonCache 的同步写，都落在清空之后；之前发起、还在编码的写入被纪元作废。
 - 查询前检查 key 是否待写（pendingKeys 里有它）：不待写就直接进磁盘队列；待写就先经过 writeQueue 再进磁盘队列，保证能读到在它之前发起的写入。编码只拖慢同一 key 的查询，其他 key 不受影响。
 - 同步磁盘查询（`QueryDiskDataSync` 等）同样等待：key 待写时先 `dispatch_sync` 到 writeQueue（已在 writeQueue 上或在编码线程上则跳过），再用 `_readSync:` 排到磁盘队列已有的 barrier 之后读（已在磁盘队列上则直接读，避免死锁）；只有 clear 待完成时只做后一步。磁盘查询读之前取快照，解码后只有快照有效才写回内存，并用 `replace:YES` 覆盖内存里已有的对象（和 SDImageCache 一样，例如已有的是另一个图片类）。所以与之重叠的写入不会被查询回填的旧图覆盖。
-- 编码并行、落盘按序：store 发起时把编码交给 SDHJPluginEncodeQueue，同时把写入排进 writeQueue；writeQueue 轮到这次写入时 `dispatch_group_wait` 它的编码，再提交磁盘修改。所以落盘顺序、完成回调顺序（主队列）都与调用顺序一致，等待时不持锁。并发上限取核数的一半：真机 iPhone 17 Pro 上，存 10 张需要编码的 512px 图从 177ms 降到 87ms，同时其他 key 的查询 p50 从 2.5ms 变为 3.8ms；用满全部核心时是 61ms / 30ms，查询抢不到 CPU。user-initiated 而不是 utility，避免主线程同步查询等低优先级编码。数据见 docs/benchmarks/sdbridge-parallel-encode-2026-12-10.md。
+- 编码并行、落盘按序：store 发起时把编码交给 SDHJPluginEncodeQueue，同时把写入排进 writeQueue；writeQueue 轮到这次写入时 `dispatch_group_wait` 它的编码，再提交磁盘修改。所以落盘顺序、完成回调顺序（主队列）都与调用顺序一致，等待时不持锁。并发上限取核数的一半：真机 iPhone 17 Pro 上，存 10 张需要编码的 512px 图从 177ms 降到 87ms，同时其他 key 的查询 p50 从 2.5ms 变为 3.8ms；用满全部核心时是 61ms / 30ms，查询抢不到 CPU。user-initiated 而不是 utility，避免主线程同步查询等低优先级编码。
 - 编码线程用线程局部标记 `SDHJPluginInEncoding` 标识：编码器（SDWebImage 的 coder，可能回调缓存）里发起的同步查询不再 `dispatch_sync` 到 writeQueue，因为 writeQueue 可能正在等这次编码。
-- 存储时，没有 imageData 就编码：优先 SDAnimatedImage 的原始动图数据；否则按 `sd_imageFormat`，未知时动图用 GIF，静态图有 alpha 用 PNG、没有用 JPEG。编码结果为 nil 时不改磁盘（SDImageCache 也不删除）。`sd_extendedObject` 归档后与图片数据在同一次写入中存为扩展数据，查询时解档回填到图片上。
+- 存储时，没有 imageData 就编码：优先 SDAnimatedImage 的原始动图数据；否则按 `sd_imageFormat`，未知时动图用 GIF，静态图有 alpha 用 PNG、没有用 JPEG。编码结果为 nil 时不改磁盘（SDImageCache 也不删除）。`sd_extendedObject` 在调用时归档（之后修改对象不影响这次写入），与图片数据在同一次写入中存为扩展数据，查询时解档回填到图片上。
+- image 为 nil、只有 imageData 且类型为 All 时，内存里没有新图可放。提交时记下内存条目的序号（`HJMemoryCache` 每次写入递增），写盘成功后只移除序号仍相同的条目；写入失败、被后来的写入取代时内存不变。
 - 内存 cost 用 `sd_memoryCost`。
 
 **查询选项。** options 按 SDWebImageOptions 解释（SDImageCache 会自己转换为 SDImageCacheOptions）：支持 `DecodeFirstFrameOnly`、`MatchAnimatedImageClass`、`QueryMemoryData`、`QueryMemoryDataSync`、`QueryDiskDataSync`；`SDWebImageContextStoreCacheType` 决定磁盘命中后是否写回内存。
@@ -527,10 +585,10 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 **持久性**
 
-- 文件先写入 tmp/，再以 rename 原子地移到 data/，不会出现半个文件。写入或删除的中途崩溃（含手动杀 App 的 SIGKILL），只会留下临时文件、孤儿文件或悬空行，由打开后的数据文件扫描清理；覆盖写被打断时，新文件与旧行的 inode 不符，读到时按未命中处理，不会返回新数据配旧的扩展数据。
+- 文件先写入 tmp/，再以 rename 原子地移到 data/，不会出现半个文件。写入或删除的中途崩溃（含手动杀 App 的 SIGKILL），只会留下临时文件、孤儿文件或悬空行，由打开后的数据文件扫描清理。覆盖写在新索引提交前被打断时，先前提交的文件仍由旧索引引用。
 - SQLite 用 WAL 加 synchronous=normal：断电可能丢失最后几次提交，但数据库不会损坏。对缓存来说，这个取舍可以接受；需要断电也不丢的路径把 `durability` 设为 Full。busy_timeout 让与检查点重叠的写入等待而不是丢失。
 - 内存中暂存的访问时间只影响 LRU 顺序，在按访问时间淘汰、进入后台、终止和关闭之前都会写回；进程被强杀时最多丢失最近不到 256 条访问时间。
-- 只有布局版本不符或数据库确实损坏（SQLITE_CORRUPT / SQLITE_NOTADB）时整个目录重置。首次解锁前、磁盘满、权限错误等暂时打不开的情况不删除任何数据，存储保持未打开并定期重试，恢复后原有数据照常可用。
+- 只有布局版本不符，或数据库确实损坏（SQLITE_CORRUPT / SQLITE_NOTADB）且救不回任何条目时，整个目录重置；部分损坏时重建数据库，只丢坏页里的条目。首次解锁前、磁盘满、权限错误等暂时打不开的情况不删除任何数据，存储保持未打开并定期重试，恢复后原有数据照常可用。
 - 写入失败可以用 HJDiskCache / HJCommonCache 的 `storeObject:` 系列方法、HJImageCache / HJVideoCache 的 `completion:(BOOL stored)` 写入方法，以及 HJResourceCache 写入方法的 success 参数得知。
 
 **性能与稳定性的关系。** 本项目规定，性能优化不得削弱持久性、数据一致性和线程安全，有取舍时优先稳定性。延迟写回访问时间、延迟加载计数、后台删除文件、锁外检查点、空闲截断 WAL、合并的写后 trim、分批的内存 trim、编码移出 barrier、并发读合并等优化，都附有对应的一致性测试和前后对比基准。
@@ -538,6 +596,7 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 ## 约束与易错点
 
 - **同一路径同一实例。** HJDiskCache 按路径返回已有实例，限额被所有使用者共享；包装类不依赖共享的 custom block。归档格式（HJCommonCache）和原样格式（其他）不能共用路径，后创建的返回 nil。HJResourceCache 同一路径也只用一个实例。
+- **一个目录一个进程，除非用多进程模式。** 单实例表只在进程内有效。App 和扩展共用目录时，双方都要用 `multiProcess:YES` 打开。
 - **先注册再使用。** HJResourceCache 的 `registerType:configuration:` 必须在第一次读写之前调用，之后返回 NO。
 - **64 位尺寸。** HJKVStorage 的尺寸接口是 int64_t（Swift 里是 Int64）；“不限”是 INT64_MAX，`removeItemsToFitSize:INT_MAX` 现在表示 2GB 上限。HJDiskCache 的 costLimit 大于等于 INT64_MAX 才视为不限。计数接口仍是 int，INT_MAX 表示不限。
 - **0 的含义。** HJMemoryCache 和 HJDiskCache 里限额为 0（或 age 小于等于 0）意味着清空；SDWebImage 里 0 意味着不限，桥接分类已做转换，自己设置限额时要注意。
@@ -553,20 +612,21 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 ### 测试布局
 
-单元测试在 Example-Swift/HJCacheDemoTests，用 HJCacheDemo scheme 运行，共 309 个测试方法。基类 `HJCacheTestCase` 为每个测试准备一个全新的空目录（tearDown 时删除），并提供 `waitUntil:timeout:`、确定性数据、普通图片和噪声图片（不可压缩，JPEG 很大）等工具；`HJTestConcurrently` 在最多 8 个工作线程上并发执行，用 `dispatch_group_async` 实现，因为 Thread Sanitizer 对 `dispatch_apply` 的 block 捕获会误报数据竞争。
+单元测试在 Example-Swift/HJCacheDemoTests，用 HJCacheDemo scheme 运行，含下表中的 553 个 XCTest 方法和 1 个 Swift Testing 占位用例。基类 `HJCacheTestCase` 为每个测试准备一个全新的空目录（tearDown 时删除），并提供 `waitUntil:timeout:`、确定性数据、普通图片和噪声图片（不可压缩，JPEG 很大）等工具；`HJTestConcurrently` 在最多 8 个工作线程上并发执行，用 `dispatch_group_async` 实现，因为 Thread Sanitizer 对 `dispatch_apply` 的 block 捕获会误报数据竞争。
 
 | 测试类 | 数量 | 覆盖 |
 | --- | --- | --- |
-| HJKVStorageTests | 50 | 三种存储类型、内联与文件互相覆盖、缺失文件、trim 顺序、运行总计、WAL 与空闲截断、busy 等待、损坏重置、旧版本清空、trash 与临时文件、并发、分批 trim 放锁与期间写入、暂时打不开时保留数据、文件标识与恢复后的文件、启动扫描（孤儿文件、悬空行、与写入并发）、持久性等级 |
-| HJDiskCacheTests | 39 | 归档、异步顺序、单实例、限额 trim、64 位尺寸、批量删除、写入失败的返回值 |
-| HJSDBridgeTests | 43 | SD 协议行为、取消、写入顺序、读写一致性、同步查询等待、与 HJCommonCache 写入的顺序、旧格式解包 |
-| HJCommonCacheTests | 36 | 两级查询与回填、代际一致性、写入顺序、removeAll 纪元、并发读合并、磁盘写入失败的返回值 |
-| HJMemoryCacheTests | 24 | LRU、限额、分批 trim、key 复制、释放线程 |
-| HJImageCacheTests | 56 | 解码、降采样、颜色空间、原尺寸解码的格式与像素、内存/磁盘分类写入、写入顺序、同路径的格式与文件名、回填与重叠写入、编解码限流、同 key 读合并、默认内存上限、原始数据存储与旧条目、不透明检测、写入结果回调 |
-| HJResourceCacheTests | 40 | 类型识别、桶隔离、注册、移动、同路径共享、默认剩余空间限制、图片回填与重叠写入、编解码限流、同 key 读合并、编码不阻塞删除且保持顺序、图片写入结果回调 |
-| HJVideoCacheTests | 21 | 文件入库、扩展数据、写入顺序、限定尺寸的缩略图、视频资源的三种存法、写入结果回调 |
+| HJKVStorageTests | 141 | 访问时间写回失败、空扩展数据、系统拒绝的文件名、前导 U+FEFF、嵌套清空、清空期间改写、三种存储类型、内联与文件互相覆盖、缺失文件、trim 顺序、运行总计、WAL 与空闲截断、busy 等待、损坏重置、旧版本清空、trash 与临时文件、并发、分批 trim 放锁与期间写入、暂时打不开时保留数据、文件标识与恢复后的文件、启动扫描（孤儿文件、悬空行、与写入并发）、持久性等级、文件名规则、写入和批量删除失败时保留旧文件、共用文件名、清空前核对格式、扫描和清空期间目录被替换、枚举 key 出错、版本文件缺失、数据库坏页的重建与中断后的安装、更新版本的目录 |
+| HJStorageSafetyTests | 15 | 入库期间的临时文件清理、移动失败放回源文件、超过 2GB 的值、非专用目录、索引丢失或使用中目录被删除后重新开始、路径写法、连续读取时的写入、空闲截断不占锁、动图成本、资源缓存打开期间的内存图片 |
+| HJDiskCacheTests | 69 | 异步元数据快照、含 NUL 的键、共享对象的扩展数据、异步请求生命周期、归档、读取期间更换解档回调、默认文件名、异步顺序、单实例、目录被删除或替换、符号链接改指、限额 trim、64 位尺寸、批量删除、写入失败的返回值 |
+| HJSDBridgeTests | 54 | 只存数据时的旧内存图片、扩展对象快照、SD 协议行为、取消、写入顺序、读写一致性、同步查询等待、与 HJCommonCache 写入的顺序、旧格式解包、多进程 |
+| HJCommonCacheTests | 71 | 空扩展数据、同步归档重入、路径别名下的写入顺序、两级查询与回填、代际一致性、写入顺序、removeAll 纪元、清空时析构重入、可变键、并发读合并、磁盘写入失败的返回值、同目录的子类、按键的扩展数据、并发开关同一路径 |
+| HJMemoryCacheTests | 29 | 成本溢出、LRU、限额、分批 trim、key 复制、释放线程 |
+| HJImageCacheTests | 76 | 系统拒绝的文件名（含视频和资源缓存）、含 NUL 的键、解码、降采样、颜色空间、原尺寸解码的格式与像素、内存/磁盘分类写入、写入顺序、同路径的格式与文件名、回填与重叠写入、编解码限流、同 key 读合并、默认内存上限、原始数据存储与旧条目、不透明检测、写入结果回调、同目录复用实例、释放缓存后写完 |
+| HJResourceCacheTests | 68 | 移动期间的写入、提交时锁定注册、含 NUL 的键、类型识别、桶隔离（含符号链接）、注册、移动、同路径共享、默认剩余空间限制、图片回填与重叠写入、编解码限流、同 key 读合并、编码不阻塞删除且保持顺序、图片写入结果回调、资源写入的次序与失败、释放缓存后写完 |
+| HJVideoCacheTests | 30 | 含 NUL 的键、文件入库、扩展数据、写入顺序、限定尺寸的缩略图、视频资源的三种存法、写入结果回调、释放缓存后写完 |
 
-另有两个示例工程：Example 是 CocoaPods 示例；Example-Swift 通过 SwiftPM 引用本地源码（`../../HJCache`），单元测试和基准都在这个工程里。
+有两个示例工程：Example 是 CocoaPods 示例；Example-Swift 通过 SwiftPM 引用本地源码（`..`，相对于 Example-Swift），单元测试和基准都在这个工程里。两者都带自定义扩展、小组件和操作扩展（共用 Example-Swift 里的代码），用 Scripts/test-on-device.sh 在真机上测 App Group 容器里的缓存，见 APP-GROUP.md。
 
 ### 基准测试
 
@@ -574,7 +634,7 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 
 | 基准类 | 用例数 | 内容 |
 | --- | --- | --- |
-| HJBenchmarkTests | 32 | 读写命中、并行读、64MB 写入期间的读延迟、20MB 大读、图片数据与解码（含首次绘制）、100MB 视频、读取中删除 1000 条、1 万条的 trim/总计/flush/打开、文件名哈希、图片读取与回填；B21–B28：32 张大图并发读、同 key 64 次并发读、1000 次内存写入、带/不带 imageData 的写入、排队编码后的删除延迟、4K 视频缩略图、视频三种存法（AVFoundation 代理测量）、带 alpha 标记的不透明图；B29 trim 1 万→5 千期间的读延迟（File、Mixed）、B30 删除 1000 条逐个与批量；B31 类照片 4000×3000 的 JPEG/HEIC 解码；B32 64px 小图磁盘命中的分步耗时（PNG/JPEG/HEIC，读取、建 source、建图、读属性、重绘，以及一次缩略图调用的替代做法）；运行结束输出设备热状态 env_thermal_state；存储层按 inline、mixed、sqlite、file 四个标签测（当前版本没有 inline，输出 n/a） |
+| HJBenchmarkTests | 45 | 读写命中、并行读、64MB 写入期间的读延迟、20MB 大读、图片数据与解码（含首次绘制）、100MB 视频、读取中删除 1000 条、1 万条的 trim/总计/flush/打开、文件名哈希、图片读取与回填；B21–B28：32 张大图并发读、同 key 64 次并发读、1000 次内存写入、带/不带 imageData 的写入、排队编码后的删除延迟、4K 视频缩略图、视频三种存法（AVFoundation 代理测量）、带 alpha 标记的不透明图；B29 trim 1 万→5 千期间的读延迟（File、Mixed）、B30 删除 1000 条逐个与批量；B31 类照片 4000×3000 的 JPEG/HEIC 解码；B32 64px 小图磁盘命中的分步耗时（PNG/JPEG/HEIC，读取、建 source、建图、读属性、重绘，以及一次缩略图调用的替代做法）；运行结束输出设备热状态 env_thermal_state；存储层按 inline、mixed、sqlite、file 四个标签测（当前版本没有 inline，输出 n/a） |
 | HJDiskCommonBenchmarkTests | 11 | HJDiskCache 与 HJCommonCache：超限写入高峰、异步 set、并发读合并、内存成本限制等 |
 | HJMemoryCacheBenchmarkTests | 8 | 内存缓存：set/get、并发混合负载、大对象覆盖期间的读延迟、空闲自动 trim 的 CPU 等 |
 | HJResourceBenchmarkTests | 7 | 资源缓存：数据和文件的类型识别、写图片数据、存 50MB 视频文件、读图片和小数据、打开桶与 typesForKey |
@@ -594,8 +654,8 @@ Mixed 下，归档后大小超过阈值的值才分配文件名（存为文件�
 - 解码基准：B12 用噪声 JPEG（最坏情况，不可压缩），B31 用程序生成的类照片图像（平滑形状加颗粒，压缩率接近真实照片），不使用第三方图片。B23 报内存缓存自己记账的字节数（totalCost）和保留比例：进程 footprint 不计这些 CGImage 的内存（真机和模拟器都只有 5–8MB），已不再使用。
 - 模拟器上的数字不等于真机，只看比值。单轮波动约 ±20%，建议至少 3 轮，小于这个幅度的差异按噪声处理。运行期间机器负载会明显影响时间类结果，内存和计数类结果更稳定。本项目要求每项性能改动都用它给出前后对比。
 
-**docs/benchmarks** 保存历次优化的对比报告：HJMemoryCache-2026-12-09.md、HJDiskCache-HJCommonCache-2026-12-09.md、HJCommonCache-write-order-SDBridge-2026-12-09.md，以及对这一系列优化的复核 verification-2026-12-10.md；fixes-write-order-shared-path-2026-12-10.md、image-memory-fill-guard-2026-12-10.md、image-video-resource-2026-12-10.md，以及真机数据 kv-trim-batches-2026-12-10.md、image-video-device-2026-12-10.md、sdbridge-parallel-encode-2026-12-10.md，以及版本对比 2.1.0-vs-3.0.0.md。
+**docs/benchmarks** 保存版本对比 2.1.0-vs-3.0.0.md。
 
 ### 发布
 
-版本 3.0.0，支持 iOS 11+。通过 CocoaPods（HJCache.podspec，默认 subspec 为 Core）和 SwiftPM（Package.swift，product 为 HJCache、HJCacheDefault、HJCacheSDBridge）发布。
+版本 3.1.0，支持 iOS 15+。通过 CocoaPods（HJCache.podspec，默认 subspec 为 Core）和 SwiftPM（Package.swift，product 为 HJCache、HJCacheDefault、HJCacheSDBridge）发布。

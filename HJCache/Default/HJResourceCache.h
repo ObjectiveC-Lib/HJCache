@@ -66,6 +66,12 @@ FOUNDATION_EXPORT HJResourceType const HJResourceTypeOther;   ///< Others/, Mixe
 /// Buckets are subdirectories of `path`. Use one instance per path: two instances on the same path
 /// share the disk caches but not the memory cache of images.
 - (nullable instancetype)initWithPath:(NSString *)path NS_DESIGNATED_INITIALIZER;
+/// `multiProcess` YES: an app and its extensions can use the directory (in an App Group container) at the same time; see
+/// HJKVStorage's initWithPath:type:multiProcess: for what that needs. A bucket whose directory is already open in
+/// this process without it is not used.
+/// Every process has to register the same types.
+- (nullable instancetype)initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess NS_DESIGNATED_INITIALIZER;
+@property (readonly) BOOL multiProcess;
 
 @property (readonly) NSString *path;
 
@@ -78,6 +84,8 @@ FOUNDATION_EXPORT HJResourceType const HJResourceTypeOther;   ///< Others/, Mixe
 
 /// Adds a type, or replaces the configuration of one (built-in types included), before the cache is first used.
 /// Returns NO once the cache has been used (a read or a write), or for an invalid configuration.
+/// Each type needs a directory of its own: one that leads to the directory of a type registered before it (a symlink)
+/// is not used, its reads miss and its writes fail.
 - (BOOL)registerType:(HJResourceType)type configuration:(HJResourceBucketConfiguration *)configuration;
 - (nullable HJResourceBucketConfiguration *)configurationForType:(HJResourceType)type;
 /// The disk cache of a type, created (opened) if needed. nil for an unknown type.
@@ -115,6 +123,9 @@ FOUNDATION_EXPORT HJResourceType const HJResourceTypeOther;   ///< Others/, Mixe
 @property HJVideoAssetStorage videoAssetStorage;
 
 /// Image assets are stored as their original data, videos per `videoAssetStorage` (falling back to the original file).
+/// A later write (once stored) or removal of the key in the same bucket supersedes a pending asset write. If the asset
+/// was retrieved, a superseded write still reports success, as with setImage:forKey:completion:. An asset that cannot
+/// be retrieved or stored changes nothing: what the key held, or an earlier write still pending, is kept.
 - (void)setAsset:(PHAsset *)asset
           forKey:(NSString *)key
     extendedData:(nullable NSData *)extendedData
@@ -138,6 +149,8 @@ FOUNDATION_EXPORT HJResourceType const HJResourceTypeOther;   ///< Others/, Mixe
 - (BOOL)containsResourceForKey:(NSString *)key type:(HJResourceType)type;
 
 /// Memory, then disk (the decoded image is put in the memory cache).
+/// One read from the disk has the scale of the screen, whatever the scale of the image that was set: see
+/// HJImageCache's getImageForKey:.
 - (nullable UIImage *)imageForKey:(NSString *)key;
 - (void)imageForKey:(NSString *)key completion:(void(^)(UIImage * _Nullable image))completion;
 
@@ -151,7 +164,9 @@ FOUNDATION_EXPORT HJResourceType const HJResourceTypeOther;   ///< Others/, Mixe
 
 #pragma mark - Maintenance
 
-/// Moves a resource stored with the wrong type. Returns NO if there was nothing to move or it failed.
+/// Moves a resource stored with the wrong type. Returns NO if there was nothing to move or it failed. When only the
+/// removal from `fromType` failed, or the resource was written there again meanwhile (through `diskCacheForType:`; the
+/// newer one is kept), the key is then stored in both: call it again to finish the move.
 - (BOOL)moveKey:(NSString *)key fromType:(HJResourceType)fromType toType:(HJResourceType)toType;
 /// `type` nil: from every type.
 - (void)removeResourceForKey:(NSString *)key type:(nullable HJResourceType)type;

@@ -5,7 +5,14 @@
 
 #import "HJCacheTestCase.h"
 #import <stdatomic.h>
+#import <sqlite3.h>
 #import <sys/stat.h>
+#import <objc/runtime.h>
+
+@interface HJCommonCacheSubclass : HJCommonCache
+@end
+@implementation HJCommonCacheSubclass
+@end
 
 @interface HJCommonCacheTests : HJCacheTestCase
 @end
@@ -58,6 +65,23 @@
     XCTAssertTrue([cache.memoryCache containsObjectForKey:@"k"]);
 }
 
+- (void)testDisplacedValuesCanReenterAWriteOnTheSameKey {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    cache.memoryCache.releaseAsynchronously = NO;
+    __weak HJCommonCache *weakCache = cache;
+    for (NSNumber *removing in @[@NO, @YES]) {
+        @autoreleasepool {
+            HJCacheDeallocProbe *probe = [HJCacheDeallocProbe new];
+            probe.onDealloc = ^{ [weakCache setObject:@"from dealloc" forKey:@"k"]; };
+            [cache.memoryCache setObject:probe forKey:@"k"];
+        }
+        if (removing.boolValue) [cache removeObjectForKey:@"k"];
+        else [cache setObject:@"replacement" forKey:@"k"];
+        XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], @"from dealloc");
+        XCTAssertEqualObjects([cache.diskCache objectForKey:@"k"], @"from dealloc");
+    }
+}
+
 - (void)testRemovalClearsBothLayers {
     HJCommonCache *cache = [self cacheNamed:@"c"];
     [cache setObject:@"value" forKey:@"k"];
@@ -66,6 +90,37 @@
     
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
     XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
+}
+
+- (void)testClearPreservesWritesFromSynchronousDealloc {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    cache.memoryCache.releaseAsynchronously = NO;
+    __weak HJCommonCache *weakCache = cache;
+    for (int mode = 0; mode < 3; mode++) {
+        __block BOOL stored = NO;
+        @autoreleasepool {
+            HJCacheDeallocProbe *probe = [HJCacheDeallocProbe new];
+            probe.onDealloc = ^{ stored = [weakCache storeObject:@"new" forKey:@"k"]; };
+            [cache.memoryCache setObject:probe forKey:@"old"];
+        }
+        if (mode == 0) {
+            [cache removeAllObjects];
+        } else {
+            XCTestExpectation *done = [self expectationWithDescription:@"cleared"];
+            if (mode == 1) {
+                [cache removeAllObjectsWithBlock:^{ [done fulfill]; }];
+            } else {
+                [cache removeAllObjectsWithProgressBlock:nil endBlock:^(BOOL error) {
+                    XCTAssertFalse(error);
+                    [done fulfill];
+                }];
+            }
+            [self waitForExpectations:@[done] timeout:5];
+        }
+        XCTAssertTrue(stored);
+        XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], @"new");
+        XCTAssertEqualObjects([cache.diskCache objectForKey:@"k"], @"new");
+    }
 }
 
 - (void)testRemoveAllClearsBothLayers {
@@ -359,14 +414,18 @@ static NSUInteger HJArchivedSize(id object) {
     XCTAssertEqual(cache.memoryCache.totalCost, size);
 }
 
-- (void)testAsyncSetGetsItsCostOnceStored {
+- (void)testAsyncSetGetsItsCostBeforeCompletion {
     HJCommonCache *cache = [self cacheNamed:@"c"];
     NSData *value = [self dataOfLength:5000 seed:4];
+    NSUInteger expectedCost = HJArchivedSize(value);
+    HJMemoryCache *memoryCache = cache.memoryCache;
     XCTestExpectation *stored = [self expectationWithDescription:@"set"];
-    [cache setObject:value forKey:@"k" withBlock:^{ [stored fulfill]; }];
+    [cache setObject:value forKey:@"k" withBlock:^{
+        XCTAssertEqual(memoryCache.totalCost, expectedCost);
+        XCTAssertEqual(memoryCache.totalCount, 1u);
+        [stored fulfill];
+    }];
     [self waitForExpectations:@[stored] timeout:5];
-    XCTAssertEqual(cache.memoryCache.totalCost, HJArchivedSize(value));
-    XCTAssertTrue(cache.memoryCache.totalCount == 1);
 }
 
 - (void)testMemoryCostLimitAppliesToCommonCacheEntries {
@@ -567,6 +626,484 @@ static NSUInteger HJArchivedSize(id object) {
     XCTAssertEqualObjects([cache objectForKey:key], expected, @"cache");
 }
 
+- (void)testAsyncWriteUsesTheKeyAtSubmission {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    [cache setObject:@"existing" forKey:@"other"];
+    NSMutableString *key = [@"original" mutableCopy];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
+    [self gateNextArchiveOf:cache started:started go:go];
+    [cache setObject:@"incoming" forKey:key withBlock:nil];
+    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    [key setString:@"other"];
+    dispatch_semaphore_signal(go);
+    [self drainDiskQueueOf:cache];
+    [self assertMemoryAndDiskOf:cache key:@"original" equal:@"incoming"];
+    [self assertMemoryAndDiskOf:cache key:@"other" equal:@"existing"];
+    [cache.memoryCache removeAllObjects];
+    XCTAssertEqualObjects([cache objectForKey:@"original"], @"incoming");
+    XCTAssertTrue([cache.memoryCache containsObjectForKey:@"original"]);
+}
+
+- (void)testAsyncReadAndBatchRemovalSnapshotMutableKeys {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    [cache.diskCache setObject:@"first" forKey:@"a"];
+    [cache.diskCache setObject:@"second" forKey:@"b"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
+    [self gateNextArchiveOf:cache started:started go:go];
+    [cache setObject:@"hold" forKey:@"hold" withBlock:nil];
+    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    NSMutableString *key = [@"a" mutableCopy];
+    XCTestExpectation *read = [self expectationWithDescription:@"read"];
+    [cache objectForKey:key withBlock:^(NSString *returnedKey, id object) {
+        XCTAssertEqualObjects(returnedKey, @"a");
+        XCTAssertEqualObjects(object, @"first");
+        [read fulfill];
+    }];
+    [cache.diskCache removeObjectsForKeys:@[key] withBlock:nil];
+    [key setString:@"b"];
+    dispatch_semaphore_signal(go);
+    [self waitForExpectations:@[read] timeout:5];
+    [self drainDiskQueueOf:cache];
+    XCTAssertFalse([cache.diskCache containsObjectForKey:@"a"]);
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"b"], @"second");
+}
+
+- (void)testFilenameProviderCanRemoveTheKeyOrClearDuringAWrite {
+    for (NSNumber *async in @[@NO, @YES]) {
+        HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:async.stringValue] threshold:1];
+        __weak HJCommonCache *weakCache = cache;
+        XCTestExpectation *entered = [self expectationWithDescription:@"filename"];
+        XCTestExpectation *done = [self expectationWithDescription:@"write completed"];
+        cache.diskCache.customFileNameBlock = ^NSString *(NSString *key) {
+            [entered fulfill];
+            if (async.boolValue) [weakCache removeAllObjects];
+            else [weakCache removeObjectForKey:key];
+            return @"entry.bin";
+        };
+        void (^completion)(BOOL) = ^(BOOL ok) {
+            XCTAssertTrue(ok, @"a later removal superseded the write");
+            [done fulfill];
+        };
+        if (async.boolValue) {
+            [cache storeObject:@"value" forKey:@"k" completion:completion];
+        } else {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                completion([cache storeObject:@"value" forKey:@"k"]);
+            });
+        }
+        [self waitForExpectations:@[entered, done] timeout:5];
+        XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
+        XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
+    }
+}
+
+- (void)testFallbackPreservesArchivedBytesAndExtendedData {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSMutableData *scratch = [NSMutableData data];
+    NSData *first = [self dataOfLength:128 seed:1];
+    NSData *second = [self dataOfLength:256 seed:2];
+    NSData *metadata = [self dataOfLength:16 seed:3];
+    NSMutableData *extended = [metadata mutableCopy];
+    [HJDiskCache setExtendedData:extended toObject:first];
+    dispatch_semaphore_t go = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(NSData *value) {
+        [scratch setData:value];
+        if ([value isEqual:second]) {
+            [extended setLength:0];
+            return nil;
+        }
+        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        return scratch;
+    };
+    cache.diskCache.customUnarchiveBlock = ^id(NSData *data) { return data; };
+    XCTestExpectation *done = [self expectationWithDescription:@"both results"];
+    done.expectedFulfillmentCount = 2;
+    [cache storeObject:first forKey:@"k" completion:^(BOOL ok) {
+        XCTAssertTrue(ok);
+        [done fulfill];
+    }];
+    [cache storeObject:second forKey:@"k" completion:^(BOOL ok) {
+        XCTAssertFalse(ok);
+        [done fulfill];
+    }];
+    dispatch_semaphore_signal(go);
+    [self waitForExpectations:@[done] timeout:5];
+    NSData *stored = (NSData *)[cache.diskCache objectForKey:@"k"];
+    XCTAssertEqualObjects(stored, first);
+    XCTAssertEqualObjects([HJDiskCache getExtendedDataFromObject:stored], metadata);
+}
+
+/// Writes of one key queued behind each other: only the last one changes the disk.
+- (void)testQueuedWritesOfOneKeyChangeTheDiskOnce {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        if ([object isEqual:@0]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        }
+        return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:nil];
+    };
+    SEL selector = NSSelectorFromString(@"_storeArchivedValue:extendedData:forKey:filename:");
+    Method method = class_getInstanceMethod([HJDiskCache class], selector);
+    XCTAssertTrue(method != NULL);
+    BOOL (*original)(id, SEL, NSData *, NSData *, NSString *, NSString *) = (void *)method_getImplementation(method);
+    __block atomic_int writes = 0;
+    IMP counting = imp_implementationWithBlock(^BOOL(id me, NSData *value, NSData *extended, NSString *key, NSString *filename) {
+        if ([key isEqualToString:@"key"]) atomic_fetch_add(&writes, 1);
+        return original(me, selector, value, extended, key, filename);
+    });
+    IMP previous = method_setImplementation(method, counting);
+    XCTestExpectation *done = [self expectationWithDescription:@"writes"];
+    done.expectedFulfillmentCount = 50;
+    for (int i = 0; i < 50; i++) {
+        [cache storeObject:@(i) forKey:@"key" completion:^(BOOL stored) {
+            XCTAssertTrue(stored);
+            [done fulfill];
+        }];
+        if (i == 0) XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    }
+    dispatch_semaphore_signal(proceed);
+    [self waitForExpectations:@[done] timeout:10];
+    method_setImplementation(method, previous);
+    XCTAssertEqual(atomic_load(&writes), 1);
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @49);
+}
+
+/// Replaces -[HJDiskCache _storeArchivedValue:extendedData:forKey:filename:] while `body` runs: `store` gets the value (as a
+/// string, see stringArchive) and returns whether to store it (NO: the write fails).
+- (void)withStores:(BOOL (^)(NSString *value))store do:(dispatch_block_t)body {
+    SEL selector = NSSelectorFromString(@"_storeArchivedValue:extendedData:forKey:filename:");
+    Method method = class_getInstanceMethod([HJDiskCache class], selector);
+    BOOL (*original)(id, SEL, NSData *, NSData *, NSString *, NSString *) = (void *)method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^BOOL(id me, NSData *value, NSData *extended, NSString *key, NSString *filename) {
+        NSString *string = [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding];
+        return store(string) && original(me, selector, value, extended, key, filename);
+    });
+    IMP previous = method_setImplementation(method, replacement);
+    body();
+    method_setImplementation(method, previous);
+}
+
+/// A write kept for a later one learns the result of both: NO when the later write and the kept one fail.
+- (void)testAKeptWriteReportsWhenItAndTheLaterOneFail {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        if ([object isEqual:@"later"]) return nil; // cannot be archived: fails
+        if ([object isEqual:@"first"]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        }
+        return [object dataUsingEncoding:NSUTF8StringEncoding];
+    };
+    __block BOOL firstStored = YES;
+    __block atomic_int tries = 0;
+    [self withStores:^BOOL(NSString *value) {
+        atomic_fetch_add(&tries, 1);
+        return NO; // the disk refuses every write
+    } do:^{
+        XCTestExpectation *first = [self expectationWithDescription:@"first"], *later = [self expectationWithDescription:@"later"];
+        [cache storeObject:@"first" forKey:@"key" completion:^(BOOL stored) {
+            firstStored = stored;
+            [first fulfill];
+        }];
+        XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        [cache storeObject:@"later" forKey:@"key" completion:^(BOOL stored) {
+            XCTAssertFalse(stored);
+            [later fulfill];
+        }];
+        dispatch_semaphore_signal(proceed);
+        [self waitForExpectations:@[first, later] timeout:5];
+    }];
+    XCTAssertEqual(atomic_load(&tries), 1, @"the kept one was tried when the later one failed");
+    XCTAssertFalse(firstStored);
+}
+
+- (void)testTwoLaterDiskFailuresFallBackToTheEarliestWrite {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(NSString *object) {
+        if ([object isEqualToString:@"first"]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        }
+        return [object dataUsingEncoding:NSUTF8StringEncoding];
+    };
+    cache.diskCache.customUnarchiveBlock = ^id(NSData *data) {
+        return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    };
+    NSMutableArray<NSString *> *attempts = [NSMutableArray new];
+    [self withStores:^BOOL(NSString *value) {
+        @synchronized (attempts) { [attempts addObject:value]; }
+        return [value isEqualToString:@"first"];
+    } do:^{
+        XCTestExpectation *done = [self expectationWithDescription:@"all results"];
+        done.expectedFulfillmentCount = 3;
+        for (NSString *value in @[@"first", @"second", @"third"]) {
+            [cache storeObject:value forKey:@"key" completion:^(BOOL stored) {
+                XCTAssertEqual(stored, [value isEqualToString:@"first"], @"%@", value);
+                [done fulfill];
+            }];
+            if ([value isEqualToString:@"first"]) {
+                XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+            }
+        }
+        dispatch_semaphore_signal(proceed);
+        [self waitForExpectations:@[done] timeout:5];
+    }];
+    XCTAssertEqualObjects(attempts, (@[@"third", @"second", @"first"]));
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"first");
+}
+
+/// Ten queued writes of one key, 3 MB each ("0"..."9" plus padding), while the disk takes only the values in `accepted`.
+/// Returns the values tried, in order; `results` gets what each write called back.
+- (NSArray<NSString *> *)triesOfLargeWritesTo:(HJCommonCache *)cache
+                                    accepting:(NSSet<NSString *> *)accepted
+                                      results:(NSMutableDictionary<NSString *, NSNumber *> *)results {
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(NSString *object) {
+        if ([object isEqualToString:@"0"]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        }
+        NSMutableData *data = [NSMutableData dataWithLength:3 * 1024 * 1024];
+        memset(data.mutableBytes, ' ', data.length);
+        [data replaceBytesInRange:NSMakeRange(0, 1) withBytes:object.UTF8String];
+        return data;
+    };
+    cache.diskCache.customUnarchiveBlock = ^id(NSData *data) {
+        return [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, 1)] encoding:NSUTF8StringEncoding];
+    };
+    NSMutableArray<NSString *> *tries = [NSMutableArray new];
+    [self withStores:^BOOL(NSString *value) {
+        NSString *name = [value substringToIndex:1];
+        @synchronized (tries) { [tries addObject:name]; }
+        return [accepted containsObject:name];
+    } do:^{
+        XCTestExpectation *done = [self expectationWithDescription:@"all results"];
+        done.expectedFulfillmentCount = 10;
+        done.assertForOverFulfill = YES;
+        for (int i = 0; i < 10; i++) {
+            NSString *value = @(i).stringValue;
+            [cache storeObject:value forKey:@"key" completion:^(BOOL stored) {
+                @synchronized (results) { results[value] = @(stored); }
+                [done fulfill];
+            }];
+            if (i == 0) XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        }
+        dispatch_semaphore_signal(proceed);
+        [self waitForExpectations:@[done] timeout:10];
+    }];
+    return tries;
+}
+
+/// Queued writes keep at most 8 MB of data per key: with 3 MB each, every third one changes the disk.
+- (void)testQueuedLargeWritesKeepABoundedAmountOfData {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSMutableDictionary *results = [NSMutableDictionary new];
+    NSSet *all = [NSSet setWithArray:@[@"0", @"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9"]];
+    NSArray *tries = [self triesOfLargeWritesTo:cache accepting:all results:results];
+    XCTAssertEqualObjects(tries, (@[@"2", @"5", @"8", @"9"]));
+    for (NSString *value in all) XCTAssertEqualObjects(results[value], @YES, @"%@", value);
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"9");
+}
+
+/// A large write that ran at once and failed drops its own data only, and calls back with the final result.
+- (void)testAFailedLargeWriteStillFallsBackToAKeptOne {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSMutableDictionary *results = [NSMutableDictionary new];
+    NSArray *tries = [self triesOfLargeWritesTo:cache accepting:[NSSet setWithObject:@"0"] results:results];
+    XCTAssertEqualObjects(tries, (@[@"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9", @"1", @"0"]));
+    for (int i = 0; i < 10; i++) XCTAssertEqualObjects(results[@(i).stringValue], @(i == 0), @"%d", i);
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"0");
+}
+
+/// The same, when the last write lands: the failed one was replaced by it, so it calls back YES.
+- (void)testAFailedLargeWriteReplacedByALaterOneIsStored {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSMutableDictionary *results = [NSMutableDictionary new];
+    [self triesOfLargeWritesTo:cache accepting:[NSSet setWithObject:@"9"] results:results];
+    for (int i = 0; i < 10; i++) XCTAssertEqualObjects(results[@(i).stringValue], @YES, @"%d", i);
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"9");
+}
+
+/// Two async writes ("0:key", then "1:key") of 3 MB for each of 12 keys, all queued before the first one runs.
+/// Returns the values tried, in order; `results` gets what each write called back.
+- (NSArray<NSString *> *)triesOfTwoLargeWritesOf12KeysTo:(HJCommonCache *)cache
+                                                accepting:(BOOL (^)(NSString *value))accepts
+                                                  results:(NSMutableDictionary<NSString *, NSNumber *> *)results {
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(NSString *object) {
+        if ([object isEqualToString:@"gate"]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            return [object dataUsingEncoding:NSUTF8StringEncoding];
+        }
+        NSMutableData *data = [NSMutableData dataWithLength:3 * 1024 * 1024];
+        memset(data.mutableBytes, ' ', data.length);
+        NSData *name = [object dataUsingEncoding:NSUTF8StringEncoding];
+        [data replaceBytesInRange:NSMakeRange(0, name.length) withBytes:name.bytes];
+        return data;
+    };
+    NSString *(^nameOf)(NSString *) = ^(NSString *value) {
+        return [[value substringToIndex:MIN(value.length, 8u)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    };
+    cache.diskCache.customUnarchiveBlock = ^id(NSData *data) {
+        return nameOf([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+    };
+    NSMutableArray<NSString *> *tries = [NSMutableArray new];
+    [self withStores:^BOOL(NSString *value) {
+        NSString *name = nameOf(value);
+        if ([name isEqualToString:@"gate"]) return YES;
+        @synchronized (tries) { [tries addObject:name]; }
+        return accepts(name);
+    } do:^{
+        XCTestExpectation *done = [self expectationWithDescription:@"all results"];
+        done.expectedFulfillmentCount = 24;
+        [cache setObject:@"gate" forKey:@"gate" withBlock:nil];
+        XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        for (int i = 0; i < 24; i++) {
+            NSString *key = @(i % 12).stringValue, *value = [NSString stringWithFormat:@"%d:%@", i / 12, key];
+            [cache storeObject:value forKey:key completion:^(BOOL stored) {
+                @synchronized (results) { results[value] = @(stored); }
+                [done fulfill];
+            }];
+        }
+        dispatch_semaphore_signal(proceed);
+        [self waitForExpectations:@[done] timeout:10];
+    }];
+    return tries;
+}
+
+/// All keys together keep at most 32 MB: of 12 first writes of 3 MB, 10 are kept and 2 change the disk at once.
+/// Done twice: the room is given back.
+- (void)testQueuedLargeWritesOfManyKeysKeepABoundedAmountOfData {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSArray *expected = @[@"0:10", @"0:11", @"1:0", @"1:1", @"1:2", @"1:3", @"1:4", @"1:5", @"1:6", @"1:7", @"1:8", @"1:9", @"1:10", @"1:11"];
+    for (int round = 0; round < 2; round++) {
+        NSMutableDictionary *results = [NSMutableDictionary new];
+        NSArray *tries = [self triesOfTwoLargeWritesOf12KeysTo:cache accepting:^BOOL(NSString *value) { return YES; } results:results];
+        XCTAssertEqualObjects(tries, expected, @"round %d", round);
+        for (NSString *value in results) XCTAssertEqualObjects(results[value], @YES, @"%@", value);
+        for (int i = 0; i < 12; i++) {
+            NSString *key = @(i).stringValue, *value = [@"1:" stringByAppendingString:key];
+            XCTAssertEqualObjects([cache.diskCache objectForKey:key], value);
+        }
+    }
+}
+
+/// The later write of every key fails: each key falls back to its first one, kept or already on disk.
+- (void)testLargeWritesOfManyKeysFallBackWhenTheLaterOnesFail {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    for (int round = 0; round < 2; round++) {
+        NSMutableDictionary *results = [NSMutableDictionary new];
+        [self triesOfTwoLargeWritesOf12KeysTo:cache accepting:^BOOL(NSString *value) { return [value hasPrefix:@"0:"]; } results:results];
+        XCTAssertEqual(results.count, 24u);
+        for (int i = 0; i < 12; i++) {
+            NSString *key = @(i).stringValue, *first = [@"0:" stringByAppendingString:key], *later = [@"1:" stringByAppendingString:key];
+            XCTAssertEqualObjects([cache.diskCache objectForKey:key], first);
+            XCTAssertEqualObjects(results[first], @YES, @"%@", first);
+            XCTAssertEqualObjects(results[later], @NO, @"%@", later);
+        }
+    }
+}
+
+/// A sync write is never kept for a later one: it changes the disk itself, and returns that result.
+- (void)testASyncWriteIsNotKeptForALaterOne {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0), syncDone = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        // The later write is asked for, but does not reach the disk before the sync one: which of two waiting writes
+        // goes first is up to the system, and a sync write that comes last is replaced, not done.
+        if ([object isEqual:@"later"]) XCTAssertEqual(dispatch_semaphore_wait(syncDone, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        return [object dataUsingEncoding:NSUTF8StringEncoding];
+    };
+    NSMutableArray<NSString *> *stored = [NSMutableArray new];
+    [self withStores:^BOOL(NSString *value) {
+        if ([value isEqualToString:@"running"]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        }
+        @synchronized (stored) { [stored addObject:value]; }
+        return YES;
+    } do:^{
+        XCTestExpectation *done = [self expectationWithDescription:@"writes"];
+        done.expectedFulfillmentCount = 2;
+        // a write of the key is changing the disk: the sync one waits for it, with a later one asked meanwhile
+        [cache storeObject:@"running" forKey:@"key" completion:^(BOOL ok) { [done fulfill]; }];
+        XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        __block BOOL syncResult = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            syncResult = [cache storeObject:@"sync" forKey:@"key"];
+            dispatch_semaphore_signal(syncDone);
+        });
+        [NSThread sleepForTimeInterval:0.2]; // the sync write has its ticket, and waits
+        [cache storeObject:@"later" forKey:@"key" completion:^(BOOL ok) { [done fulfill]; }];
+        dispatch_semaphore_signal(proceed);
+        [self waitForExpectations:@[done] timeout:10]; // the later write came after the sync one
+        XCTAssertTrue(syncResult);
+    }];
+    NSArray *expected = @[@"running", @"sync", @"later"];
+    XCTAssertEqualObjects(stored, expected);
+}
+
+/// A write kept for a later one is not done after a removeAll, even if a write asked for after that fails.
+- (void)testAKeptWriteIsNotDoneAfterARemoveAll {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    XCTestExpectation *failed = [self expectationWithDescription:@"the write after the removeAll"];
+    __weak HJCommonCache *weakCache = cache;
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        if ([object isEqual:@"first"]) {
+            dispatch_semaphore_signal(started);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        } else if ([object isEqual:@"second"]) {
+            // "first" was kept for this one: now a removeAll, and a write after it that fails
+            [weakCache removeAllObjectsWithBlock:^{}];
+            [weakCache storeObject:@"fails" forKey:@"key" completion:^(BOOL stored) {
+                XCTAssertFalse(stored);
+                [failed fulfill];
+            }];
+        } else if ([object isEqual:@"fails"]) {
+            return nil;
+        }
+        return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:nil];
+    };
+    [cache storeObject:@"first" forKey:@"key" completion:nil];
+    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    [cache storeObject:@"second" forKey:@"key" completion:nil];
+    dispatch_semaphore_signal(proceed);
+    [self waitForExpectations:@[failed] timeout:5];
+    XCTAssertNil([cache.diskCache objectForKey:@"key"]);
+}
+
+- (void)testFailedLaterWriteDoesNotDiscardTheEarlierPendingWrite {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    dispatch_semaphore_t proceed = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        if ([object isEqual:@"later"]) return nil;
+        dispatch_semaphore_signal(started);
+        dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:nil];
+    };
+    XCTestExpectation *first = [self expectationWithDescription:@"first write"];
+    XCTestExpectation *second = [self expectationWithDescription:@"failed later write"];
+    [cache storeObject:@"first" forKey:@"key" completion:^(BOOL stored) {
+        XCTAssertTrue(stored);
+        [first fulfill];
+    }];
+    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    [cache storeObject:@"later" forKey:@"key" completion:^(BOOL stored) {
+        XCTAssertFalse(stored);
+        [second fulfill];
+    }];
+    dispatch_semaphore_signal(proceed);
+    [self waitForExpectations:@[first, second] timeout:5];
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"first");
+}
+
 - (void)testSyncSetAfterAPendingAsyncSetWins {
     HJCommonCache *cache = [self cacheNamed:@"c"];
     dispatch_semaphore_t started = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
@@ -727,6 +1264,375 @@ static NSUInteger HJArchivedSize(id object) {
         NSString *key = [NSString stringWithFormat:@"k%d", k];
         [self assertMemoryAndDiskOf:cache key:key equal:last[key]];
     }
+}
+
+- (void)testPathAliasesOrderWritesAcrossBothTiers {
+    HJCommonCache *first = [self cacheNamed:@"c"];
+    HJCommonCache *second = [[HJCommonCache alloc] initWithPath:[[self pathNamed:@"c"] stringByAppendingString:@"/./"]];
+    XCTAssertEqual(first, second);
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    dispatch_semaphore_t go = dispatch_semaphore_create(0);
+    [self gateNextArchiveOf:first started:started go:go];
+    [first setObject:@"older" forKey:@"k" withBlock:nil];
+    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertTrue([second storeObject:@"newer" forKey:@"k"]);
+    dispatch_semaphore_signal(go);
+    [self drainDiskQueueOf:first];
+    [self assertMemoryAndDiskOf:first key:@"k" equal:@"newer"];
+    [second removeAllObjects];
+    XCTAssertNil([first objectForKey:@"k"]);
+}
+
+#pragma mark - One instance per directory
+
+- (void)testASubclassCannotTakeOverAnOpenCache {
+    HJCommonCache *base = [self cacheNamed:@"c"];
+    [base setObject:@"value" forKey:@"k"];
+    XCTAssertNil([[HJCommonCacheSubclass alloc] initWithPath:[self pathNamed:@"c"]], @"never a base class object typed as the subclass");
+    XCTAssertEqualObjects([base objectForKey:@"k"], @"value");
+
+    HJCommonCacheSubclass *subclass = [[HJCommonCacheSubclass alloc] initWithPath:[self pathNamed:@"s"]];
+    XCTAssertNotNil(subclass);
+    XCTAssertEqual([[HJCommonCacheSubclass alloc] initWithPath:[self pathNamed:@"s"]], subclass);
+    XCTAssertEqual([self cacheNamed:@"s"], subclass, @"an instance of a subclass is a HJCommonCache");
+}
+
+- (void)testASubclassCanOpenThePathOnceTheOtherCacheIsGone {
+    @autoreleasepool { [[self cacheNamed:@"c"] setObject:@"value" forKey:@"k"]; }
+    HJCommonCacheSubclass *subclass = [[HJCommonCacheSubclass alloc] initWithPath:[self pathNamed:@"c"]];
+    XCTAssertEqualObjects([subclass objectForKey:@"k"], @"value");
+}
+
+- (void)testOpeningAndClosingOnePathConcurrentlyLosesNoWrite {
+    NSString *path = [self pathNamed:@"c"];
+    HJTestConcurrently(8, ^(size_t worker) {
+        NSString *key = [NSString stringWithFormat:@"w%zu", worker];
+        for (int i = 0; i < 100; i++) @autoreleasepool {
+            [[[HJCommonCache alloc] initWithPath:path] setObject:@(i) forKey:key withBlock:nil];
+            if (i % 3 == 0) [[[HJCommonCache alloc] initWithPath:path] setObject:@(i) forKey:key];
+        }
+    });
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:path];
+    [self drainDiskQueueOf:cache];
+    for (int worker = 0; worker < 8; worker++) {
+        [self assertMemoryAndDiskOf:cache key:[NSString stringWithFormat:@"w%d", worker] equal:@99];
+    }
+}
+
+#pragma mark - Extended data per entry
+
+/// Both keys unarchive to one object (a tagged number): an association can only hold the data of one of them.
+- (void)testExtendedDataBelongsToTheEntryInMemoryAndOnDisk {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSData *metadata = [self dataOfLength:8 seed:1];
+    XCTAssertTrue([cache storeObject:@42 forKey:@"a" extendedData:metadata]);
+    XCTAssertTrue([cache storeObject:@42 forKey:@"b" extendedData:nil]);
+    for (NSString *tier in @[@"memory", @"disk", @"memory, filled from the disk"]) {
+        if ([tier isEqualToString:@"disk"]) [cache.memoryCache removeAllObjects];
+        NSData *a = nil, *b = metadata;
+        XCTAssertEqualObjects([cache objectForKey:@"b" extendedData:&b], @42);
+        XCTAssertEqualObjects([cache objectForKey:@"a" extendedData:&a], @42);
+        XCTAssertNil(b, @"%@", tier);
+        XCTAssertEqualObjects(a, metadata, @"%@", tier);
+    }
+    // an entry read by the ordinary methods fills memory with its extended data too
+    [cache.memoryCache removeAllObjects];
+    XCTAssertEqualObjects([HJDiskCache getExtendedDataFromObject:[cache objectForKey:@"a"]], metadata);
+    [HJDiskCache setExtendedData:nil toObject:[cache objectForKey:@"a"]];
+    NSData *a = nil;
+    XCTAssertEqualObjects([cache objectForKey:@"a" extendedData:&a], @42);
+    XCTAssertEqualObjects(a, metadata);
+
+    [cache setObject:@43 forKey:@"a"];
+    XCTAssertEqualObjects([cache objectForKey:@"a" extendedData:&a], @43);
+    XCTAssertNil(a, @"replaced with the value");
+    a = metadata;
+    XCTAssertNil([cache objectForKey:@"missing" extendedData:&a]);
+    XCTAssertNil(a);
+    XCTAssertTrue([cache storeObject:nil forKey:@"b" extendedData:metadata]);
+    XCTAssertFalse([cache containsObjectForKey:@"b"]);
+}
+
+/// An async write takes the association when it is called: it may be another entry's by the time it is archived.
+- (void)testAsyncWriteTakesTheExtendedDataOfTheCall {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    NSData *metadata = [self dataOfLength:8 seed:1];
+    NSMutableString *object = [@"value" mutableCopy];
+    [HJDiskCache setExtendedData:metadata toObject:object];
+    dispatch_semaphore_t go = dispatch_semaphore_create(0);
+    [cache.diskCache setObject:@"hold" forKey:@"other" withBlock:^{
+        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    }];
+    [cache setObject:object forKey:@"k" withBlock:nil];
+    [HJDiskCache setExtendedData:[self dataOfLength:8 seed:2] toObject:object];
+    dispatch_semaphore_signal(go);
+    [self drainDiskQueueOf:cache];
+    NSData *inMemory = nil, *onDisk = nil;
+    XCTAssertEqualObjects([cache objectForKey:@"k" extendedData:&inMemory], @"value");
+    XCTAssertEqualObjects([cache.diskCache objectForKey:@"k" extendedData:&onDisk], @"value");
+    XCTAssertEqualObjects(inMemory, metadata);
+    XCTAssertEqualObjects(onDisk, metadata);
+}
+
+- (void)testSyncArchiveCannotUndoReentrantClearOrOverwrite {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    __weak HJCommonCache *weakCache = cache;
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        if ([object isEqual:@"clear"]) [weakCache removeAllObjects];
+        if ([object isEqual:@"overwrite"]) [weakCache setObject:@"new" forKey:@"k"];
+        return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:NULL];
+    };
+    XCTAssertTrue([cache storeObject:@"clear" forKey:@"k"]);
+    [self assertMemoryAndDiskOf:cache key:@"k" equal:nil];
+    XCTAssertTrue([cache storeObject:@"overwrite" forKey:@"k" extendedData:[self dataOfLength:4 seed:1]]);
+    [self assertMemoryAndDiskOf:cache key:@"k" equal:@"new"];
+    XCTAssertEqual(cache.memoryCache.totalCost, (NSUInteger)cache.diskCache.totalCost);
+}
+
+- (void)testEmptyExtendedDataIsTheSameFromMemoryAndDisk {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    XCTAssertTrue([cache storeObject:@"v" forKey:@"k" extendedData:[NSData data]]);
+    NSData *inMemory = nil, *onDisk = nil, *filled = nil;
+    XCTAssertEqualObjects([cache objectForKey:@"k" extendedData:&inMemory], @"v");
+    [cache.memoryCache removeAllObjects];
+    XCTAssertEqualObjects([cache objectForKey:@"k" extendedData:&onDisk], @"v");
+    XCTAssertEqualObjects([cache objectForKey:@"k" extendedData:&filled], @"v");
+    XCTAssertEqualObjects(inMemory, [NSData data]);
+    XCTAssertEqualObjects(onDisk, [NSData data]);
+    XCTAssertEqualObjects(filled, [NSData data]);
+}
+
+#pragma mark - Sync reads behind an async removal
+
+/// Holds the disk queue of `cache` until the returned semaphore is signalled.
+- (dispatch_semaphore_t)holdDiskQueueOf:(HJCommonCache *)cache {
+    dispatch_semaphore_t go = dispatch_semaphore_create(0), held = dispatch_semaphore_create(0);
+    [cache.diskCache removeObjectForKey:@"not there" withBlock:^(NSString *key) {
+        dispatch_semaphore_signal(held);
+        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+    }];
+    dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
+    return go;
+}
+
+- (void)testSyncReadsDoNotSeeWhatAnAsyncRemovalIsAboutToRemove {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    [cache setObject:@"old" forKey:@"k"];
+    [cache setObject:@"other" forKey:@"other"];
+    [cache.memoryCache removeAllObjects];
+    dispatch_semaphore_t go = [self holdDiskQueueOf:cache];
+    XCTestExpectation *removed = [self expectationWithDescription:@"removed"];
+    [cache removeObjectForKey:@"k" withBlock:^(NSString *key) {
+        XCTAssertNil([cache objectForKey:key]);
+        [removed fulfill];
+    }];
+    NSData *extendedData = [NSData data];
+    XCTAssertNil([cache objectForKey:@"k"]);
+    XCTAssertNil([cache objectForKey:@"k" extendedData:&extendedData]);
+    XCTAssertNil(extendedData);
+    XCTAssertFalse([cache containsObjectForKey:@"k"]);
+    XCTAssertEqualObjects([cache objectForKey:@"other"], @"other");
+    // a later write of the key is seen
+    [cache setObject:@"new" forKey:@"k" withBlock:nil];
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
+    [cache removeObjectForKey:@"k" withBlock:nil];
+    XCTAssertNil([cache objectForKey:@"k"]);
+    dispatch_semaphore_signal(go);
+    [self waitForExpectations:@[removed] timeout:10];
+    [cache setObject:@"again" forKey:@"k"];
+    [cache.memoryCache removeAllObjects];
+    XCTAssertTrue([cache containsObjectForKey:@"k"]);
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"again");
+}
+
+- (void)testSyncReadsDoNotSeeWhatAnAsyncClearIsAboutToRemove {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    [cache setObject:@"old" forKey:@"k"];
+    dispatch_semaphore_t go = [self holdDiskQueueOf:cache];
+    XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
+    [cache removeAllObjectsWithBlock:^{ [cleared fulfill]; }];
+    XCTAssertNil([cache objectForKey:@"k"]);
+    XCTAssertFalse([cache containsObjectForKey:@"k"]);
+    [cache setObject:@"new" forKey:@"n"];
+    XCTAssertEqualObjects([cache objectForKey:@"n"], @"new");
+    dispatch_semaphore_signal(go);
+    [self waitForExpectations:@[cleared] timeout:10];
+    XCTAssertTrue(([self waitUntil:^BOOL { return [cache.diskCache containsObjectForKey:@"n"]; } timeout:5]));
+    [cache.memoryCache removeAllObjects];
+    XCTAssertEqualObjects([cache objectForKey:@"n"], @"new");
+    XCTAssertNil([cache objectForKey:@"k"]);
+}
+
+- (void)testAFailedAsyncRemovalLeavesTheValueReadable {
+    HJCommonCache *cache = [self cacheNamed:@"c"];
+    [cache setObject:@"old" forKey:@"k"];
+    sqlite3 *db = NULL;
+    XCTAssertEqual(sqlite3_open([cache.diskCache.path stringByAppendingPathComponent:@"manifest.sqlite"].UTF8String, &db), SQLITE_OK);
+    XCTAssertEqual(sqlite3_exec(db, "create trigger keep before delete on manifest begin select raise(abort, 'kept'); end;", NULL, NULL, NULL), SQLITE_OK);
+    XCTestExpectation *done = [self expectationWithDescription:@"done"];
+    [cache removeObjectForKey:@"k" withBlock:^(NSString *key) { [done fulfill]; }];
+    [self waitForExpectations:@[done] timeout:10];
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"old");
+    sqlite3_exec(db, "drop trigger keep;", NULL, NULL, NULL);
+    sqlite3_close(db);
+}
+
+#pragma mark - Several processes
+
+// The other process is a storage of its own on the same directory (see HJKVStorageTests.m).
+
+- (HJCommonCache *)multiCacheNamed:(NSString *)name {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:name] threshold:20480 multiProcess:YES];
+    XCTAssertTrue(cache.diskCache.multiProcess);
+    return cache;
+}
+
+- (HJKVStorage *)otherProcessNamed:(NSString *)name {
+    return [[HJKVStorage alloc] initWithPath:[self pathNamed:name] type:HJKVStorageTypeMixed multiProcess:YES];
+}
+
+/// What a cache stores for `object`.
+- (NSData *)storedBytesOf:(id<NSCoding>)object {
+    HJCommonCache *cache = [self multiCacheNamed:@"bytes"];
+    XCTAssertTrue([cache storeObject:object forKey:@"k"]);
+    return [[self otherProcessNamed:@"bytes"] getItemValueForKey:@"k"];
+}
+
+- (void)testMemoryFollowsTheOtherProcess {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    NSData *new = [self storedBytesOf:@"new"];
+    XCTAssertTrue([cache storeObject:@"old" forKey:@"k"]);
+    XCTAssertTrue([cache storeObject:@"mine" forKey:@"k2"]);
+    XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], @"old");
+    XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
+    XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
+    XCTAssertNil([cache.memoryCache objectForKey:@"k"]);
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
+    XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], @"new", @"in memory again");
+    XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k2"], @"mine", @"another key stays");
+    XCTAssertTrue([other removeItemForKey:@"k"]);
+    XCTAssertNil([cache objectForKey:@"k"]);
+    XCTAssertFalse([cache containsObjectForKey:@"k"]);
+    XCTAssertTrue([other removeAllItems]);
+    XCTAssertNil([cache objectForKey:@"k2"]);
+    XCTAssertTrue([cache storeObject:@"again" forKey:@"k2"]);
+    XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k2"], @"again");
+    // extended data, asynchronous reads
+    XCTAssertTrue([other saveItemWithKey:@"k2" value:new filename:nil extendedData:[self dataOfLength:3 seed:1]]);
+    NSData *extended = nil;
+    XCTAssertEqualObjects([cache objectForKey:@"k2" extendedData:&extended], @"new");
+    XCTAssertEqualObjects(extended, [self dataOfLength:3 seed:1]);
+    XCTAssertTrue([other removeItemForKey:@"k2"]);
+    XCTestExpectation *read = [self expectationWithDescription:@"read"];
+    [cache objectForKey:@"k2" withBlock:^(NSString *key, id object) {
+        XCTAssertNil(object);
+        [read fulfill];
+    }];
+    [self waitForExpectations:@[read] timeout:5];
+}
+
+/// This process' own changes cost no disk read, also of keys that share the counter.
+- (void)testOwnWritesStayInMemoryWithSeveralProcesses {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    for (int i = 0; i < 6000; i++) [cache.memoryCache setObject:@(i) forKey:@(i).stringValue];
+    for (int i = 0; i < 300; i++) XCTAssertTrue([cache storeObject:@(i) forKey:@(i).stringValue]);
+    for (int i = 0; i < 6000; i++) XCTAssertEqualObjects([cache.memoryCache objectForKey:@(i).stringValue], @(i));
+    [cache removeAllObjects];
+    [cache.memoryCache setObject:@"v" forKey:@"direct"];
+    XCTAssertEqualObjects([cache.memoryCache objectForKey:@"direct"], @"v");
+}
+
+/// An asynchronous write is found right after the call, whatever the other process writes before it reaches the disk.
+- (void)testAQueuedWriteIsFoundDespiteTheOtherProcess {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    NSData *new = [self storedBytesOf:@"new"];
+    dispatch_semaphore_t blocked = dispatch_semaphore_create(0);
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) {
+        dispatch_semaphore_wait(blocked, DISPATCH_TIME_FOREVER);
+        return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:NULL];
+    };
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache storeObject:@"mine" forKey:@"k" completion:^(BOOL ok) {
+        XCTAssertTrue(ok);
+        [stored fulfill];
+    }];
+    XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"mine");
+    dispatch_semaphore_signal(blocked);
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"mine", @"written last");
+    XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
+}
+
+/// Once a write of the other process has returned, no read finds an older value; whatever is read and written meanwhile.
+- (void)testNoReadIsOlderThanTheOtherProcess {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    NSMutableArray<NSData *> *bytes = [NSMutableArray array];
+    for (int i = 0; i < 300; i++) [bytes addObject:[self storedBytesOf:@(i)]];
+    __block atomic_int written = -1, stale = 0;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    for (int thread = 0; thread < 3; thread++) dispatch_group_async(group, queue, ^{
+        for (int n = 0; atomic_load(&written) < 299; n++) @autoreleasepool {
+            int least = atomic_load(&written);
+            NSNumber *read = (NSNumber *)[cache objectForKey:@"k"];
+            if (least >= 0 && (!read || read.intValue < least)) atomic_fetch_add(&stale, 1);
+            if (thread == 0) [cache setObject:@(n) forKey:@(n % 20).stringValue];
+        }
+    });
+    dispatch_group_async(group, queue, ^{
+        for (int i = 0; i < 300; i++) @autoreleasepool {
+            [other removeItemForKey:@(i % 20).stringValue];
+            if ([other saveItemWithKey:@"k" value:bytes[i]]) atomic_store(&written, i);
+        }
+    });
+    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(atomic_load(&stale), 0);
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @299);
+}
+
+- (void)testMultiProcessNeedsADirectoryOpenedForIt {
+    HJCommonCache *one = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"one"]];
+    XCTAssertFalse(one.diskCache.multiProcess);
+    XCTAssertNil([[HJCommonCache alloc] initWithPath:[self pathNamed:@"one"] threshold:20480 multiProcess:YES]);
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    XCTAssertEqual([[HJCommonCache alloc] initWithPath:[self pathNamed:@"m"]], cache);
+}
+
+/// When the handler is called a read finds the new value, although the old one is in memory.
+- (void)testAnObserverReadsTheNewValue {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    NSData *new = [self storedBytesOf:@"new"];
+    XCTAssertTrue([cache storeObject:@"old" forKey:@"k"]);
+    XCTestExpectation *heard = [self expectationWithDescription:@"heard"];
+    HJCacheObservation *observation = [cache.diskCache observeKeys:@[@"k"] changeHandler:^(NSArray<NSString *> *keys) {
+        XCTAssertEqualObjects(keys, @[@"k"]);
+        XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
+        [heard fulfill];
+    }];
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"old");
+    XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
+    [self waitForExpectations:@[heard] timeout:10];
+    [observation invalidate];
+}
+
+/// See testChangesOfAKilledProcessAreCounted in HJDiskCacheTests.m.
+- (void)testMemoryIsNotTrustedAfterAProcessWasKilled {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    XCTAssertTrue([cache storeObject:@"old" forKey:@"k"]);
+    int fd = open([cache.diskCache.path stringByAppendingPathComponent:@"shared"].fileSystemRepresentation, O_RDWR);
+    uint32_t changing = 1;
+    XCTAssertEqual(pwrite(fd, &changing, sizeof(changing), 40), (ssize_t)sizeof(changing));
+    close(fd);
+    XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"], @"at once, without a write");
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"old", @"from the disk");
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"old");
+    XCTAssertTrue([cache.memoryCache containsObjectForKey:@"k"], @"stays in memory again");
 }
 
 @end

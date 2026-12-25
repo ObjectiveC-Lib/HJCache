@@ -272,4 +272,33 @@ static uint64_t HJSDFootprint(void) {
     [self report:@"sd_common_store_10_encoded_512px_total" value:HJSDMedian(storeTimes) unit:@"ms"];
 }
 
+/// The call itself (what the calling thread waits for) and the whole store, with and without an extended object, and
+/// for data without an image.
+- (void)testS06_StoreCallWithExtendedObject {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"s06"]];
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(32, 32)];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) { [context fillRect:CGRectMake(0, 0, 16, 16)]; }];
+    NSData *data = UIImagePNGRepresentation(image);
+    NSArray *names = @[@"plain", @"extended", @"data_only"];
+    const int n = 100;
+    for (int mode = 0; mode < 3; mode++) {
+        image.sd_extendedObject = mode == 1 ? @{@"url": @"https://example.com/a.png", @"etag": @"0123456789abcdef", @"size": @1024} : nil;
+        NSMutableArray *calls = [NSMutableArray array], *totals = [NSMutableArray array];
+        for (int r = 0; r < 20; r++) @autoreleasepool {
+            XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+            stored.expectedFulfillmentCount = n;
+            CFTimeInterval t = CACurrentMediaTime();
+            for (int i = 0; i < n; i++) {
+                [cache storeImage:mode == 2 ? nil : image imageData:data forKey:[NSString stringWithFormat:@"k%d", i]
+                        cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
+            }
+            [calls addObject:@((CACurrentMediaTime() - t) / n * 1e6)];
+            [self waitForExpectations:@[stored] timeout:30];
+            [totals addObject:@((CACurrentMediaTime() - t) / n * 1e6)];
+        }
+        [self report:[@"sd_store_call_" stringByAppendingString:names[mode]] value:HJSDMedian(calls) unit:@"us/op"];
+        [self report:[@"sd_store_total_" stringByAppendingString:names[mode]] value:HJSDMedian(totals) unit:@"us/op"];
+    }
+}
+
 @end

@@ -8,6 +8,7 @@
 
 #import "ViewController.h"
 #import <HJCache/HJKVStorage.h>
+#import "HJCacheDemo-Swift.h"
 
 @interface ViewController ()
 
@@ -18,11 +19,32 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     // Do any additional setup after loading the view, typically from a nib.
-    
+
+    // App 和扩展同时使用一个缓存：自定义扩展需要 iOS 26
+    if (@available(iOS 26.0, *)) {
+        [HJAppGroupExample runTest];
+        if (HJAppGroupExample.isTesting) return;
+        [self addAppGroupButton];
+    }
+
     // 延迟执行测试，确保界面加载完成
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self runHJKVStorageTests];
     });
+}
+
+- (void)addAppGroupButton API_AVAILABLE(ios(26.0)) {
+    __weak typeof(self) weakSelf = self;
+    UIAction *action = [UIAction actionWithTitle:@"App 和扩展同时使用一个缓存" image:nil identifier:nil handler:^(UIAction *sender) {
+        [weakSelf presentViewController:HJAppGroupExample.viewController animated:YES completion:nil];
+    }];
+    UIButton *button = [UIButton buttonWithConfiguration:UIButtonConfiguration.filledButtonConfiguration primaryAction:action];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [button.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [button.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    ]];
 }
 
 - (void)runHJKVStorageTests {
@@ -64,8 +86,8 @@
         
         // 测试获取统计信息
         int count = [fileStorage getItemsCount];
-        int size = [fileStorage getItemsSize];
-        NSLog(@"统计信息: 数量=%d, 大小=%d", count, size);
+        int64_t size = [fileStorage getItemsSize];
+        NSLog(@"统计信息: 数量=%d, 大小=%lld", count, (long long)size);
         
         // 测试删除数据
         BOOL deleteResult = [fileStorage removeItemForKey:testKey];
@@ -129,7 +151,7 @@
         if (item && item.value) {
             NSString *readString3 = [[NSString alloc] initWithData:item.value encoding:NSUTF8StringEncoding];
             NSLog(@"读取数据: ✓ 成功 - %@", readString3);
-            NSLog(@"文件信息: 文件名=%@, 大小=%d", item.filename, item.size);
+            NSLog(@"文件信息: 文件名=%@, 大小=%lld", item.filename, (long long)item.size);
         } else {
             NSLog(@"读取数据: ✗ 失败");
         }

@@ -29,6 +29,8 @@ NS_ASSUME_NONNULL_BEGIN
 ///   run on the main queue. A cancelled asynchronous query reports (nil, nil, SDImageCacheTypeNone) once, on the main queue.
 /// - The disk limits are HJDiskCache's (`diskCache.costLimit`, `ageLimit`...), counted from the last access,
 ///   not SDImageCacheConfig's; `shouldCacheImagesInMemory` and other SDImageCacheConfig options are not read.
+/// - An app and its extensions can share the images: each creates the cache with `multiProcess` YES, on one directory in
+///   the App Group container.
 @interface HJCommonCache (SDAdditions) <SDImageCache>
 
 @end

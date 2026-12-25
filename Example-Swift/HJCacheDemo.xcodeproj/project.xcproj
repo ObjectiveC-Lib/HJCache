@@ -13,7 +13,7 @@
   "packages": [
     {
       "kind": "local",
-      "path": "../../HJCache",
+      "path": "..",
     }, {
       "kind": "remote",
       "repository": "https://github.com/SDWebImage/SDWebImage.git",
@@ -24,6 +24,50 @@
   ],
   "files": [
     { "kind": "folder", "path": "HJCacheDemo", "target-membership": [ "HJCacheDemo" ] },
+    { "kind": "folder", "path": "HJCacheDemoShared", "target-membership": [ "HJCacheDemo", "HJCacheDemoAction", "HJCacheDemoExtension", "HJCacheDemoWidget" ] },
+    {
+      "kind": "folder",
+      "path": "HJCacheDemoAction",
+      "target-membership": [
+        "HJCacheDemoAction",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "HJCacheDemoAction",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
+      ],
+    }, {
+      "kind": "folder",
+      "path": "HJCacheDemoWidget",
+      "target-membership": [
+        "HJCacheDemoWidget",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "HJCacheDemoWidget",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
+      ],
+    }, {
+      "kind": "folder",
+      "path": "HJCacheDemoExtension",
+      "target-membership": [
+        "HJCacheDemoExtension",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "HJCacheDemoExtension",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
+      ],
+    },
     { "kind": "folder", "path": "HJCacheDemoTests", "target-membership": [ "HJCacheDemoTests" ] },
     { "kind": "folder", "path": "HJCacheDemoUITests", "target-membership": [ "HJCacheDemoUITests" ] },
     { "kind": "folder", "path": "HJCacheDemoBenchmarks", "target-membership": [ "HJCacheDemoBenchmarks" ] },
@@ -35,8 +79,12 @@
         { "path": "<PRODUCTS>/HJCacheDemoTests.xctest", "id": "5547A17930C69B2D0055B128", "type": "wrapper.cfbundle", "index": false },
         { "path": "<PRODUCTS>/HJCacheDemoUITests.xctest", "id": "5547A18330C69B2D0055B128", "type": "wrapper.cfbundle", "index": false },
         { "path": "<PRODUCTS>/HJCacheDemoBenchmarks.xctest", "id": "B3C4D5E6F708192A3B4C5D6F", "type": "wrapper.cfbundle", "index": false },
+        { "path": "<PRODUCTS>/HJCacheDemoExtension.appex", "id": "5FBC509A2CAAABEE4A849D53", "type": "wrapper.extensionkit-extension", "index": false, "target-membership": [ { "build-phase": "HJCacheDemo/copy/Embed ExtensionKit Extensions", "header-preservation": "remove-on-copy" } ] },
+        { "path": "<PRODUCTS>/HJCacheDemoWidget.appex", "id": "9846F9FE015A1A20E0F832FB", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "HJCacheDemo/copy/Embed Foundation Extensions", "header-preservation": "remove-on-copy" } ] },
+        { "path": "<PRODUCTS>/HJCacheDemoAction.appex", "id": "5B18599B72AE277EC7FE3484", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "HJCacheDemo/copy/Embed Foundation Extensions", "header-preservation": "remove-on-copy" } ] },
       ],
     },
+    { "path": "HJCacheDemo.entitlements", "index": true },
   ],
   "targets": [
     {
@@ -44,22 +92,37 @@
       "id": "5547A16B30C69B2D0055B128",
       "product": "Products/HJCacheDemo.app",
       "product-type": "application",
+      "dependencies": [
+        "HJCacheDemoExtension",
+        "HJCacheDemoWidget",
+        "HJCacheDemoAction",
+      ],
       "build-phases": [
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "copy",
+          "name": "Embed ExtensionKit Extensions",
+          "bundle-base-path": "build-products-directory",
+          "relative-path": "$(EXTENSIONS_FOLDER_PATH)",
+        }, {
+          "kind": "copy",
+          "name": "Embed Foundation Extensions",
+          "bundle-base-path": "plugins-directory",
+        },
       ],
       "package-product-members": [
         {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCache",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCacheDefault",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCacheSDBridge",
           "build-phase": { "build-phase": "frameworks" },
         }, {
@@ -71,12 +134,14 @@
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
+        "CODE_SIGN_ENTITLEMENTS": "HJCacheDemo.entitlements",
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
         "DEVELOPMENT_TEAM": "TYRMUJ835H",
         "ENABLE_APP_SANDBOX": "YES",
         "ENABLE_PREVIEWS": "YES",
         "ENABLE_USER_SELECTED_FILES": "readonly",
+        "EX_ENABLE_EXTENSION_POINT_GENERATION": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",
@@ -123,15 +188,15 @@
       ],
       "package-product-members": [
         {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCache",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCacheDefault",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCacheSDBridge",
           "build-phase": { "build-phase": "frameworks" },
         }, {
@@ -177,15 +242,15 @@
       ],
       "package-product-members": [
         {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCache",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCacheDefault",
           "build-phase": { "build-phase": "frameworks" },
         }, {
-          "package": "HJCache",
+          "package": "..",
           "product-name": "HJCacheSDBridge",
           "build-phase": { "build-phase": "frameworks" },
         }, {
@@ -248,6 +313,159 @@
         "TARGETED_DEVICE_FAMILY": "1,2,7",
         "TEST_TARGET_NAME": "HJCacheDemo",
         "XROS_DEPLOYMENT_TARGET": "27.2",
+      },
+    }, {
+      "name": "HJCacheDemoExtension",
+      "id": "AF1034AAF784AFF93A8B6DC5",
+      "product": "Products/HJCacheDemoExtension.appex",
+      "product-type": "extensionkit-extension",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "..",
+          "product-name": "HJCache",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "..",
+          "product-name": "HJCacheDefault",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "..",
+          "product-name": "HJCacheSDBridge",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "SDWebImage",
+          "product-name": "SDWebImage",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "APPLICATION_EXTENSION_API_ONLY": "YES",
+        "CODE_SIGN_ENTITLEMENTS": "HJCacheDemo.entitlements",
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "TYRMUJ835H",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "HJCacheDemoExtension/Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "HJCache",
+        "IPHONEOS_DEPLOYMENT_TARGET": "26.6",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "@executable_path/Frameworks",
+          "@executable_path/../../Frameworks",
+        ],
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "navy.HJCacheSwift.probeext",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SDKROOT": "iphoneos",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+      },
+    }, {
+      "name": "HJCacheDemoWidget",
+      "id": "44018614980272795AD49A7E",
+      "product": "Products/HJCacheDemoWidget.appex",
+      "product-type": "app-extension",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "..",
+          "product-name": "HJCache",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "..",
+          "product-name": "HJCacheDefault",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "..",
+          "product-name": "HJCacheSDBridge",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "SDWebImage",
+          "product-name": "SDWebImage",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "APPLICATION_EXTENSION_API_ONLY": "YES",
+        "CODE_SIGN_ENTITLEMENTS": "HJCacheDemo.entitlements",
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "TYRMUJ835H",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "HJCacheDemoWidget/Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "HJCache",
+        "IPHONEOS_DEPLOYMENT_TARGET": "26.6",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "@executable_path/Frameworks",
+          "@executable_path/../../Frameworks",
+        ],
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "navy.HJCacheSwift.widget",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SDKROOT": "iphoneos",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+      },
+    }, {
+      "name": "HJCacheDemoAction",
+      "id": "09CFC60AB0CA1AAA3A45C2D0",
+      "product": "Products/HJCacheDemoAction.appex",
+      "product-type": "app-extension",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "..",
+          "product-name": "HJCache",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "..",
+          "product-name": "HJCacheDefault",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "..",
+          "product-name": "HJCacheSDBridge",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "SDWebImage",
+          "product-name": "SDWebImage",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "APPLICATION_EXTENSION_API_ONLY": "YES",
+        "CODE_SIGN_ENTITLEMENTS": "HJCacheDemo.entitlements",
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "TYRMUJ835H",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "HJCacheDemoAction/Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "HJCache",
+        "IPHONEOS_DEPLOYMENT_TARGET": "26.6",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "@executable_path/Frameworks",
+          "@executable_path/../../Frameworks",
+        ],
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "navy.HJCacheSwift.action",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SDKROOT": "iphoneos",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
       },
     },
   ],

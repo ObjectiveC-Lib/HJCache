@@ -669,6 +669,80 @@
     [self waitForExpectations:@[done] timeout:20];
 }
 
+- (void)testBridgeFilenameProviderCanRemoveTheSameKey {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"] threshold:1];
+    __weak HJCommonCache *weakCache = cache;
+    XCTestExpectation *entered = [self expectationWithDescription:@"filename"];
+    XCTestExpectation *done = [self expectationWithDescription:@"store"];
+    cache.diskCache.customFileNameBlock = ^NSString *(NSString *key) {
+        [entered fulfill];
+        [weakCache removeObjectForKey:key];
+        return @"image.png";
+    };
+    UIImage *image = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
+    [cache storeImage:image imageData:UIImagePNGRepresentation(image) forKey:@"k"
+            cacheType:SDImageCacheTypeAll completion:^{ [done fulfill]; }];
+    [self waitForExpectations:@[entered, done] timeout:5];
+    XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
+    XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
+}
+
+- (void)testBridgeStoreSnapshotsKeyBeforeEncoding {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    HJGateEncoder *encoder = [self installGateEncoder];
+    encoder.gated = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    NSMutableString *key = [@"original" mutableCopy];
+    XCTestExpectation *done = [self expectationWithDescription:@"stored"];
+    [cache storeImage:encoder.gated imageData:nil forKey:key cacheType:SDImageCacheTypeAll completion:^{
+        [done fulfill];
+    }];
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    [key setString:@"other"];
+    dispatch_semaphore_signal(encoder.go);
+    [self waitForExpectations:@[done] timeout:5];
+    XCTAssertNotNil([cache.diskCache dataForKey:@"original"]);
+    XCTAssertNil([cache.diskCache dataForKey:@"other"]);
+}
+
+- (void)testBridgeCompletionSeesDiskChangeWithALaterCommonWritePending {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    HJGateEncoder *encoder = [self installGateEncoder];
+    encoder.gated = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    cache.memoryCache.releaseAsynchronously = NO;
+    cache.diskCache.customArchiveBlock = ^NSData *(id object) { return nil; };
+
+    dispatch_semaphore_t pending = dispatch_semaphore_create(0), proceed = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        HJCacheDeallocProbe *probe = [HJCacheDeallocProbe new];
+        probe.onDealloc = ^{
+            // The common write has a sequence number and changed memory, but has not queued its disk work.
+            dispatch_semaphore_signal(pending);
+            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+        };
+        [cache.memoryCache setObject:probe forKey:@"k"];
+    }
+    HJDiskCache *diskCache = cache.diskCache;
+    XCTestExpectation *bridgeDone = [self expectationWithDescription:@"bridge store"];
+    [cache storeImage:encoder.gated imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{
+        XCTAssertNotNil([diskCache dataForKey:@"k"]);
+        [bridgeDone fulfill];
+    }];
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTestExpectation *commonDone = [self expectationWithDescription:@"common store"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [cache storeObject:@"later" forKey:@"k" completion:^(BOOL stored) {
+            XCTAssertFalse(stored);
+            [commonDone fulfill];
+        }];
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(pending, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    dispatch_semaphore_signal(encoder.go);
+    [self waitForExpectations:@[bridgeDone] timeout:5];
+    dispatch_semaphore_signal(proceed);
+    [self waitForExpectations:@[commonDone] timeout:5];
+    XCTAssertNotNil([cache.diskCache dataForKey:@"k"]);
+}
+
 - (void)testHJCommonCacheSyncRemoveAfterABridgeStoreStillEncodingWins {
     HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
@@ -831,6 +905,250 @@
     [cache storeImage:[self imageWithSize:CGSizeMake(20, 20) opaque:YES] imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
     [self waitForExpectations:@[stored] timeout:10];
     XCTAssertTrue(encoder.queried);
+}
+
+
+- (void)testBridgeStoreKeepsTheImageDataAtSubmission {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    HJGateEncoder *encoder = [self installGateEncoder];
+    encoder.gated = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    XCTestExpectation *held = [self expectationWithDescription:@"held"], *done = [self expectationWithDescription:@"stored"];
+    [cache storeImage:encoder.gated imageData:nil forKey:@"held" cacheType:SDImageCacheTypeDisk completion:^{ [held fulfill]; }];
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    NSData *expected = UIImagePNGRepresentation([self imageWithSize:CGSizeMake(8, 8) opaque:YES]);
+    NSMutableData *data = [expected mutableCopy];
+    [cache storeImage:nil imageData:data forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [done fulfill]; }];
+    [data resetBytesInRange:NSMakeRange(0, data.length)]; // its disk change waits for the held one
+    dispatch_semaphore_signal(encoder.go);
+    [self waitForExpectations:@[held, done] timeout:5];
+    XCTAssertEqualObjects([cache.diskCache dataForKey:@"k"], expected);
+}
+
+#pragma mark - Data without an image, extended object
+
+- (CGFloat)widthOf:(NSString *)key in:(HJCommonCache *)cache {
+    XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
+    __block CGFloat width = 0;
+    [cache queryImageForKey:key options:0 context:nil cacheType:SDImageCacheTypeAll completion:^(UIImage *image, NSData *data, SDImageCacheType type) {
+        width = image.size.width * image.scale;
+        [queried fulfill];
+    }];
+    [self waitForExpectations:@[queried] timeout:5];
+    return width;
+}
+
+- (void)testDataStoredWithoutAnImageReplacesTheImageInMemory {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    UIImage *old = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    CGFloat oldWidth = old.size.width * old.scale;
+    UIImage *new = [self imageWithSize:CGSizeMake(8, 8) opaque:YES];
+    NSData *data = UIImagePNGRepresentation(new);
+    void (^store)(NSData *, SDImageCacheType) = ^(NSData *imageData, SDImageCacheType type) {
+        XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+        [cache storeImage:nil imageData:imageData forKey:@"k" cacheType:type completion:^{ [stored fulfill]; }];
+        [self waitForExpectations:@[stored] timeout:5];
+    };
+    [cache storeImage:old imageData:nil forKey:@"k" cacheType:SDImageCacheTypeMemory completion:nil];
+    store(nil, SDImageCacheTypeAll);
+    XCTAssertEqual([self widthOf:@"k" in:cache], oldWidth, @"nothing was stored");
+    store(data, SDImageCacheTypeDisk);
+    XCTAssertEqual([self widthOf:@"k" in:cache], oldWidth, @"the disk alone was asked for");
+    store(data, SDImageCacheTypeAll);
+    XCTAssertEqual([self widthOf:@"k" in:cache], new.size.width * new.scale);
+}
+
+/// Only the image that was in memory when the data was stored goes, not one stored while the data was on its way.
+- (void)testDataStoredWithoutAnImageKeepsANewerImageInMemory {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    HJGateEncoder *encoder = [self installGateEncoder];
+    encoder.gated = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    UIImage *image = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
+    NSData *data = UIImagePNGRepresentation([self imageWithSize:CGSizeMake(8, 8) opaque:YES]);
+    for (NSString *key in @[@"same", @"other", @"replaced"]) {
+        [cache storeImage:image imageData:nil forKey:key cacheType:SDImageCacheTypeMemory completion:nil];
+    }
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    stored.expectedFulfillmentCount = 4;
+    [cache storeImage:encoder.gated imageData:nil forKey:@"held" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    for (NSString *key in @[@"same", @"other", @"replaced"]) { // their disk changes wait for the held one
+        [cache storeImage:nil imageData:data forKey:key cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
+    }
+    UIImage *other = [self imageWithSize:CGSizeMake(12, 12) opaque:YES];
+    [cache storeImage:image imageData:nil forKey:@"same" cacheType:SDImageCacheTypeMemory completion:nil]; // the very same object
+    [cache storeImage:other imageData:nil forKey:@"other" cacheType:SDImageCacheTypeMemory completion:nil];
+    dispatch_semaphore_signal(encoder.go);
+    [self waitForExpectations:@[stored] timeout:5];
+    XCTAssertEqual([cache.memoryCache objectForKey:@"same"], image);
+    XCTAssertEqual([cache.memoryCache objectForKey:@"other"], other);
+    XCTAssertNil([cache.memoryCache objectForKey:@"replaced"]);
+}
+
+- (void)testBridgeStoresTheExtendedObjectOfTheCall {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    HJGateEncoder *encoder = [self installGateEncoder];
+    UIImage *image = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    encoder.gated = image;
+    NSMutableDictionary *first = [@{@"v": @"first"} mutableCopy];
+    image.sd_extendedObject = first;
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    first[@"v"] = @"changed"; // the object itself
+    image.sd_extendedObject = @{@"v": @"second"};
+    dispatch_semaphore_signal(encoder.go);
+    [self waitForExpectations:@[stored] timeout:5];
+    __block UIImage *found = nil;
+    [cache queryImageForKey:@"k" options:SDWebImageQueryDiskDataSync context:nil cacheType:SDImageCacheTypeDisk
+                 completion:^(UIImage *diskImage, NSData *data, SDImageCacheType cacheType) { found = diskImage; }];
+    XCTAssertEqualObjects(found.sd_extendedObject, (@{@"v": @"first"}));
+}
+
+#pragma mark - Several processes
+
+// The other process is a storage of its own on the same directory (see HJKVStorageTests.m).
+
+- (HJCommonCache *)multiCacheNamed:(NSString *)name {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:name] threshold:20480 multiProcess:YES];
+    XCTAssertTrue(cache.diskCache.multiProcess);
+    return cache;
+}
+
+- (HJKVStorage *)otherProcessNamed:(NSString *)name {
+    return [[HJKVStorage alloc] initWithPath:[self pathNamed:name] type:HJKVStorageTypeMixed multiProcess:YES];
+}
+
+/// The width of what a query finds, 0 if nothing.
+- (NSInteger)widthInCache:(HJCommonCache *)cache type:(SDImageCacheType)type from:(SDImageCacheType *)from {
+    __block NSInteger width = 0;
+    [cache queryImageForKey:@"k" options:SDWebImageQueryDiskDataSync context:nil cacheType:type
+                 completion:^(UIImage *image, NSData *data, SDImageCacheType cacheType) {
+        width = (NSInteger)image.size.width;
+        if (from) *from = cacheType;
+    }];
+    return width;
+}
+
+- (NSData *)pngOfWidth:(NSInteger)width {
+    return UIImagePNGRepresentation([self imageWithSize:CGSizeMake(width, 4) opaque:YES]);
+}
+
+- (void)storeWidth:(NSInteger)width in:(HJCommonCache *)cache {
+    XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
+    [cache storeImage:[self imageWithSize:CGSizeMake(width, 4) opaque:YES] imageData:[self pngOfWidth:width] forKey:@"k"
+            cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
+    [self waitForExpectations:@[stored] timeout:10];
+}
+
+- (void)testBridgeQueriesFollowTheOtherProcess {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    SDImageCacheType from = SDImageCacheTypeNone;
+    [self storeWidth:10 in:cache];
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:&from], 10);
+    XCTAssertEqual(from, SDImageCacheTypeMemory);
+    // replaced: not from memory any more, then in memory again
+    XCTAssertTrue([other saveItemWithKey:@"k" value:[self pngOfWidth:11]]);
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeMemory from:NULL], 0);
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:&from], 11);
+    XCTAssertEqual(from, SDImageCacheTypeDisk);
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:&from], 11);
+    XCTAssertEqual(from, SDImageCacheTypeMemory);
+    // removed, in the ways a cache is asked
+    XCTAssertTrue([other removeItemForKey:@"k"]);
+    XCTestExpectation *contains = [self expectationWithDescription:@"contains"];
+    [cache containsImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^(SDImageCacheType type) {
+        XCTAssertEqual(type, SDImageCacheTypeNone);
+        [contains fulfill];
+    }];
+    XCTestExpectation *query = [self expectationWithDescription:@"query"];
+    [cache queryImageForKey:@"k" options:0 context:nil cacheType:SDImageCacheTypeAll
+                 completion:^(UIImage *image, NSData *data, SDImageCacheType type) {
+        XCTAssertNil(image);
+        XCTAssertNil(data);
+        [query fulfill];
+    }];
+    [self waitForExpectations:@[contains, query] timeout:10];
+    // cleared
+    [self storeWidth:12 in:cache];
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeMemory from:NULL], 12);
+    XCTAssertTrue([other removeAllItems]);
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:NULL], 0);
+}
+
+/// Once the completion of a store, removal or clear is called, the other process finds the change.
+- (void)testTheOtherProcessFindsWhatTheBridgeDid {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    [self storeWidth:10 in:cache];
+    XCTAssertEqualObjects([other getItemValueForKey:@"k"], [self pngOfWidth:10], @"the image data as it is");
+    XCTestExpectation *removed = [self expectationWithDescription:@"removed"];
+    [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [removed fulfill]; }];
+    [self waitForExpectations:@[removed] timeout:10];
+    XCTAssertNil([other getItemValueForKey:@"k"]);
+    [self storeWidth:11 in:cache];
+    XCTAssertTrue([other saveItemWithKey:@"theirs" value:[self pngOfWidth:12]]);
+    XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
+    [cache clearWithCacheType:SDImageCacheTypeAll completion:^{ [cleared fulfill]; }];
+    [self waitForExpectations:@[cleared] timeout:10];
+    XCTAssertEqual([other getItemsCount], 0);
+}
+
+/// The other process replaces the image after a query read it and before the query puts it in memory.
+- (void)testAQueryOverlappedByTheOtherProcessLeavesNoOldImageInMemory {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    XCTAssertTrue([other saveItemWithKey:@"k" value:[self pngOfWidth:10]]);
+    HJGateCoder *coder = [HJGateCoder new];
+    coder.decoding = dispatch_semaphore_create(0);
+    coder.go = dispatch_semaphore_create(0);
+    [coder arm];
+    XCTestExpectation *query = [self expectationWithDescription:@"query"];
+    [cache queryImageForKey:@"k" options:0 context:@{SDWebImageContextImageCoder: coder} cacheType:SDImageCacheTypeAll
+                 completion:^(UIImage *image, NSData *data, SDImageCacheType type) {
+        XCTAssertEqual(image.size.width, 10, @"what was there when it was read");
+        [query fulfill];
+    }];
+    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+    XCTAssertTrue([other saveItemWithKey:@"k" value:[self pngOfWidth:11]]);
+    dispatch_semaphore_signal(coder.go);
+    [self waitForExpectations:@[query] timeout:10];
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeMemory from:NULL], 0);
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:NULL], 11);
+}
+
+/// Queries on several threads while the other process replaces the image: none finds one older than what was stored
+/// before the query began.
+- (void)testNoBridgeQueryIsOlderThanTheOtherProcess {
+    HJCommonCache *cache = [self multiCacheNamed:@"m"];
+    HJKVStorage *other = [self otherProcessNamed:@"m"];
+    const int steps = 300;
+    NSMutableArray<NSData *> *images = [NSMutableArray new];
+    for (int i = 1; i <= steps; i++) [images addObject:[self pngOfWidth:i]];
+    __block atomic_int stored = 0, old = 0, failed = 0;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int i = 1; i <= steps; i++) {
+            if (![other saveItemWithKey:@"k" value:images[i - 1]]) atomic_fetch_add(&failed, 1);
+            atomic_store(&stored, i);
+        }
+    });
+    for (int t = 0; t < 3; t++) {
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            int least = 0;
+            NSDate *end = [NSDate dateWithTimeIntervalSinceNow:60];
+            while (least < steps && end.timeIntervalSinceNow > 0) {
+                @autoreleasepool {
+                    least = atomic_load(&stored);
+                    if ([self widthInCache:cache type:SDImageCacheTypeAll from:NULL] < least) atomic_fetch_add(&old, 1);
+                }
+            }
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    XCTAssertEqual(atomic_load(&failed), 0);
+    XCTAssertEqual(atomic_load(&old), 0);
+    XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:NULL], steps);
 }
 
 @end

@@ -300,6 +300,26 @@ static uint64_t HJResFootprint(void) {
     [self report:@"res_types_for_key_4_buckets" value:HJResMedian(runs) unit:@"us/op"];
 }
 
+/// moveKey:fromType:toType: of a value in the database (4KB) and of files.
+- (void)testR08_MoveBetweenTypes {
+    HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"m"]];
+    NSArray *sizes = @[@4096, @(1024 * 1024), @(20 * 1024 * 1024)];
+    NSArray *names = @[@"res_move_4KB", @"res_move_1MB", @"res_move_20MB"];
+    for (NSUInteger s = 0; s < sizes.count; s++) {
+        NSString *key = [self keyAt:(int)s];
+        [cache setData:[self mp4OfLength:[sizes[s] unsignedIntegerValue]] forKey:key type:HJResourceTypeOther mimeType:nil extendedData:nil completion:nil];
+        [self drain:cache];
+        NSMutableArray *runs = [NSMutableArray array];
+        for (int r = 0; r < 200; r++) @autoreleasepool {
+            CFTimeInterval t = CACurrentMediaTime();
+            BOOL ok = [cache moveKey:key fromType:r % 2 ? HJResourceTypeVideo : HJResourceTypeOther toType:r % 2 ? HJResourceTypeOther : HJResourceTypeVideo];
+            [runs addObject:@((CACurrentMediaTime() - t) * 1e6)];
+            XCTAssertTrue(ok);
+        }
+        [self report:names[s] value:HJResMedian(runs) unit:@"us/op"];
+    }
+}
+
 @end
 
 #endif

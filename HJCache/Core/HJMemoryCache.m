@@ -12,6 +12,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <pthread.h>
 #import <os/lock.h>
+#import <stdatomic.h>
 
 /// Number of tail nodes a trim evicts per lock acquisition. Trims take the lock once per batch and release it
 /// in between, so a batch bounds how long they keep readers and writers waiting.
@@ -38,25 +39,93 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     }
 }
 
+/// Consumes the detached dictionary after unlocking. Release it directly for synchronous callers.
+static void HJMemoryCacheReleaseDictionary(CFMutableDictionaryRef dictionary, BOOL asynchronously, BOOL onMainThread) {
+    if (!dictionary) return;
+    if (asynchronously || (onMainThread && !pthread_main_np())) {
+        dispatch_queue_t queue = onMainThread ? dispatch_get_main_queue() : HJMemoryCacheGetReleaseQueue();
+        dispatch_async(queue, ^{ CFRelease(dictionary); });
+    } else {
+        CFRelease(dictionary);
+    }
+}
+
+/*
+ Several processes
+ -----------------
+ When other processes change the directory of the disk cache (`multiProcess`), an entry here may be outdated. The storage
+ counts the changes of other processes by key, in shared memory (_HJKVKeyChanges in HJKVStorage.m). Every entry has the
+ count, its version, from when it was put here; for a value read from the disk, from before the read. An entry with
+ another version than the key has now is not found, so the caller reads the disk. Keys share counters: a change of
+ another key can cost a disk read, never an old value.
+
+ While a write of this process is on its way to the disk, its value is the one to find whatever others write: it will
+ replace that. So the entries put here during a write of their key (_beginWriteOfKey:) are valid until it ends.
+ */
+@interface _HJMemoryKeyWrite : NSObject {
+@public
+    NSUInteger count;
+    uint64_t serial;
+}
+@end
+@implementation _HJMemoryKeyWrite
+@end
+
+@interface _HJKeyChanges : NSObject // _HJKVKeyChanges
+- (uint32_t)versionOfKey:(NSString *)key;
+@end
+
 @interface _HJLinkedMapNode : NSObject {
     @package
     __unsafe_unretained _HJLinkedMapNode *_prev;
     __unsafe_unretained _HJLinkedMapNode *_next;
     id _key;
     id _value;
+    NSData *_extendedData;
     NSObject *_writeToken;
     NSUInteger _cost;
     NSTimeInterval _time;
+    uint64_t _serial; // of the set that put the value here
 }
 @end
 
 @implementation _HJLinkedMapNode
 @end
 
+/// An entry of a cache that follows the changes of other processes. A class of its own, so the others stay as small.
+@interface _HJVersionedMapNode : _HJLinkedMapNode {
+    @package
+    uint32_t _version;     // see "Several processes"
+    uint64_t _writeSerial; // of the _HJMemoryKeyWrite during which it was put here, or 0
+}
+@end
+
+@implementation _HJVersionedMapNode
+@end
+
+/// Whether the entry can be found (see "Several processes"). `writes`: `_writes`, nil when the cache follows no changes:
+/// then every entry can, and it is of the plain class. `version`: that of the key, taken before the lock.
+/// Takes the node instead of looking it up and returning it: a returned one can end up in the caller's autorelease pool,
+/// and what it holds would then outlive its removal.
+static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, uint32_t version,
+                                   __unsafe_unretained NSDictionary<NSString *, _HJMemoryKeyWrite *> *writes) {
+    if (!found || !writes) return found != nil;
+    __unsafe_unretained _HJVersionedMapNode *node = (_HJVersionedMapNode *)found;
+    if (node->_version == version) return YES;
+    if (node->_writeSerial == 0) return NO;
+    _HJMemoryKeyWrite *write = writes[node->_key];
+    return write && write->serial == node->_writeSerial;
+}
+
 @interface _HJLinkedMap : NSObject {
     @package
     CFMutableDictionaryRef _dic;
-    NSUInteger _totalCost;
+    // At most NSUIntegerMax entries of cost NSUIntegerMax. Keep the excess for later subtractions.
+#if __LP64__
+    unsigned __int128 _totalCost;
+#else
+    uint64_t _totalCost;
+#endif
     NSUInteger _totalCount;
     _HJLinkedMapNode *_head;
     _HJLinkedMapNode *_tail;
@@ -67,7 +136,7 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 - (void)bringNodeToHead:(_HJLinkedMapNode *)node;
 - (void)removeNode:(_HJLinkedMapNode *)node;
 - (_HJLinkedMapNode *)removeTailNode;
-- (void)removeAll;
+- (CFMutableDictionaryRef)detachAll CF_RETURNS_RETAINED;
 @end
 
 @implementation _HJLinkedMap
@@ -140,28 +209,15 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     return tail;
 }
 
-- (void)removeAll {
+- (CFMutableDictionaryRef)detachAll {
     _totalCost = 0;
     _totalCount = 0;
     _head = nil;
     _tail = nil;
-    if (_dic && CFDictionaryGetCount(_dic) > 0) {
-        CFMutableDictionaryRef holder = _dic;
-        _dic = CFDictionaryCreateMutable(CFAllocatorGetDefault(), 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        
-        if (_releaseAsynchronously) {
-            dispatch_queue_t queue = _releaseOnMainThread ? dispatch_get_main_queue():HJMemoryCacheGetReleaseQueue();
-            dispatch_async(queue, ^{
-                CFRelease(holder);
-            });
-        } else if (_releaseOnMainThread && !pthread_main_np()) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                CFRelease(holder);
-            });
-        } else {
-            CFRelease(holder);
-        }
-    }
+    if (!_dic || CFDictionaryGetCount(_dic) == 0) return NULL;
+    CFMutableDictionaryRef old = _dic;
+    _dic = CFDictionaryCreateMutable(CFAllocatorGetDefault(), 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    return old;
 }
 
 @end
@@ -170,20 +226,61 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 @implementation HJMemoryCache {
     os_unfair_lock _lock;
     _HJLinkedMap *_lru;
+    uint64_t _lastSerial; // see _serialForKey:
     dispatch_queue_t _queue;
+    NSTimeInterval _autoTrimInterval; // _lock
+    uint64_t _autoTrimGeneration; // counts the changes of the interval (_lock)
+    // See "Several processes".
+    atomic_bool _followsChanges;
+    _Atomic(CFTypeRef) _changes;  // retained; set once
+    NSMutableDictionary<NSString *, _HJMemoryKeyWrite *> *_writes; // _lock; nil: entries have no version
+    uint64_t _lastWriteSerial; // _lock
     BOOL _costTrimPending; // a cost trim from setObject is enqueued on _queue and has not started yet (guarded by _lock)
 }
 
 #pragma mark - Private
 
-- (void)_trimRecursively {
+/// The auto trim: a round every `autoTrimInterval`. A new interval starts a new chain of rounds; the round that waits for
+/// the old one finds another generation and ends its chain.
+- (void)_scheduleAutoTrimForGeneration:(uint64_t)generation {
+    os_unfair_lock_lock(&_lock);
+    NSTimeInterval interval = _autoTrimInterval;
+    BOOL current = generation == _autoTrimGeneration;
+    os_unfair_lock_unlock(&_lock);
+    // off: 0, negative, NaN, or longer than dispatch_time can tell
+    if (!current || !(interval > 0) || interval >= (double)(INT64_MAX / NSEC_PER_SEC)) return;
+    interval = MAX(interval, 0.01);
     __weak typeof(self) _self = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_autoTrimInterval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
         __strong typeof(_self) self = _self;
-        if (!self) return;
+        if (![self _isAutoTrimGeneration:generation]) return;
         [self _trimInBackground];
-        [self _trimRecursively];
+        [self _scheduleAutoTrimForGeneration:generation];
     });
+}
+
+- (BOOL)_isAutoTrimGeneration:(uint64_t)generation {
+    os_unfair_lock_lock(&_lock);
+    BOOL current = generation == _autoTrimGeneration;
+    os_unfair_lock_unlock(&_lock);
+    return current;
+}
+
+- (NSTimeInterval)autoTrimInterval {
+    os_unfair_lock_lock(&_lock);
+    NSTimeInterval interval = _autoTrimInterval;
+    os_unfair_lock_unlock(&_lock);
+    return interval;
+}
+
+- (void)setAutoTrimInterval:(NSTimeInterval)autoTrimInterval {
+    os_unfair_lock_lock(&_lock);
+    BOOL changed = autoTrimInterval != _autoTrimInterval;
+    _autoTrimInterval = autoTrimInterval;
+    if (changed) _autoTrimGeneration++;
+    uint64_t generation = _autoTrimGeneration;
+    os_unfair_lock_unlock(&_lock);
+    if (changed) [self _scheduleAutoTrimForGeneration:generation];
 }
 
 - (void)_trimInBackground {
@@ -192,22 +289,22 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     if (self.costLimit == NSUIntegerMax && self.countLimit == NSUIntegerMax && !(self.ageLimit < DBL_MAX)) return;
     dispatch_async(_queue, ^{
         // through the (atomic) getters: the limits are set from other threads without the lock
-        [self _trimToCost:self.costLimit];
+        NSUInteger limit = self.costLimit;
+        if (limit != NSUIntegerMax) [self _trimToCost:limit];
         [self _trimToCount:self.countLimit];
         [self _trimToAge:self.ageLimit];
     });
 }
 
 - (void)_trimToCost:(NSUInteger)costLimit {
+    if (costLimit == 0) {
+        [self removeAllObjects];
+        return;
+    }
     BOOL finish = NO;
     BOOL releaseOnMainThread = NO;
     os_unfair_lock_lock(&_lock);
-    if (costLimit == 0) {
-        [_lru removeAll];
-        finish = YES;
-    } else if (_lru->_totalCost <= costLimit) {
-        finish = YES;
-    }
+    finish = _lru->_totalCost <= costLimit;
     os_unfair_lock_unlock(&_lock);
     if (finish) return;
     
@@ -234,15 +331,14 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 }
 
 - (void)_trimToCount:(NSUInteger)countLimit {
+    if (countLimit == 0) {
+        [self removeAllObjects];
+        return;
+    }
     BOOL finish = NO;
     BOOL releaseOnMainThread = NO;
     os_unfair_lock_lock(&_lock);
-    if (countLimit == 0) {
-        [_lru removeAll];
-        finish = YES;
-    } else if (_lru->_totalCount <= countLimit) {
-        finish = YES;
-    }
+    finish = _lru->_totalCount <= countLimit;
     os_unfair_lock_unlock(&_lock);
     if (finish) return;
     
@@ -269,16 +365,15 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 }
 
 - (void)_trimToAge:(NSTimeInterval)ageLimit {
+    if (ageLimit <= 0) {
+        [self removeAllObjects];
+        return;
+    }
     BOOL finish = NO;
     NSTimeInterval now = CACurrentMediaTime();
     BOOL releaseOnMainThread = NO;
     os_unfair_lock_lock(&_lock);
-    if (ageLimit <= 0) {
-        [_lru removeAll];
-        finish = YES;
-    } else if (!_lru->_tail || (now - _lru->_tail->_time) <= ageLimit) {
-        finish = YES;
-    }
+    finish = !_lru->_tail || (now - _lru->_tail->_time) <= ageLimit;
     os_unfair_lock_unlock(&_lock);
     if (finish) return;
     
@@ -329,7 +424,13 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
                                                     name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self
                                                     name:UIApplicationDidEnterBackgroundNotification object:nil];
-    [_lru removeAll];
+    if (_lru) {
+        BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
+        BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
+        HJMemoryCacheReleaseDictionary([_lru detachAll], releaseAsynchronously, releaseOnMainThread);
+    }
+    CFTypeRef changes = atomic_load(&_changes);
+    if (changes) CFRelease(changes);
 }
 
 - (instancetype)init {
@@ -349,7 +450,7 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
                                              selector:@selector(_appDidReceiveMemoryWarningNotification) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(_appDidEnterBackgroundNotification) name:UIApplicationDidEnterBackgroundNotification object:nil];
-    [self _trimRecursively];
+    [self _scheduleAutoTrimForGeneration:0];
     return self;
 }
 
@@ -362,7 +463,7 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 
 - (NSUInteger)totalCost {
     os_unfair_lock_lock(&_lock);
-    NSUInteger totalCost = _lru->_totalCost;
+    NSUInteger totalCost = (NSUInteger)MIN(_lru->_totalCost, NSUIntegerMax);
     os_unfair_lock_unlock(&_lock);
     return totalCost;
 }
@@ -393,21 +494,68 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     os_unfair_lock_unlock(&_lock);
 }
 
+#pragma mark - Several processes (see the comment at the top)
+
+- (void)_followChanges:(nullable id)changes {
+    dispatch_block_t release = nil;
+    os_unfair_lock_lock(&_lock);
+    if (changes && !atomic_load(&_changes)) atomic_store(&_changes, CFBridgingRetain(changes));
+    if (!_writes) {
+        release = [self _detachAllLocked]; // without versions
+        _writes = [NSMutableDictionary new];
+        atomic_store(&_followsChanges, true);
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (release) release();
+}
+
+- (uint32_t)_versionOfKey:(id)key {
+    if (!atomic_load_explicit(&_followsChanges, memory_order_acquire)) return 0;
+    CFTypeRef changes = atomic_load(&_changes);
+    if (!changes || ![key isKindOfClass:[NSString class]]) return 0;
+    return [(__bridge _HJKeyChanges *)changes versionOfKey:key];
+}
+
+- (void)_beginWriteOfKey:(NSString *)key {
+    if (!atomic_load_explicit(&_followsChanges, memory_order_acquire)) return;
+    os_unfair_lock_lock(&_lock);
+    _HJMemoryKeyWrite *write = _writes[key];
+    if (!write) {
+        write = [_HJMemoryKeyWrite new];
+        write->serial = ++_lastWriteSerial;
+        _writes[key] = write;
+    }
+    write->count++;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (void)_endWriteOfKey:(NSString *)key {
+    if (!atomic_load_explicit(&_followsChanges, memory_order_acquire)) return;
+    os_unfair_lock_lock(&_lock);
+    _HJMemoryKeyWrite *write = _writes[key];
+    if (write && --write->count == 0) [_writes removeObjectForKey:key];
+    os_unfair_lock_unlock(&_lock);
+}
+
 #pragma mark - Access Methods
 
 
 - (BOOL)containsObjectForKey:(id)key {
     if (!key) return NO;
+    uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
-    BOOL contains = CFDictionaryContainsKey(_lru->_dic, (__bridge const void *)(key));
+    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    BOOL contains = HJNodeIsCurrent(node, version, _writes);
     os_unfair_lock_unlock(&_lock);
     return contains;
 }
 
 - (nullable id)objectForKey:(id)key {
     if (!key) return nil;
+    uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
     _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    if (!HJNodeIsCurrent(node, version, _writes)) node = nil;
     if (node) {
         node->_time = CACurrentMediaTime();
         [_lru bringNodeToHead:node];
@@ -417,18 +565,52 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     return value;
 }
 
+- (nullable id)_objectForKey:(id)key extendedData:(NSData **)extendedData {
+    *extendedData = nil;
+    if (!key) return nil;
+    NSData *data = nil;
+    uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
+    os_unfair_lock_lock(&_lock);
+    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    if (!HJNodeIsCurrent(node, version, _writes)) node = nil;
+    if (node) {
+        node->_time = CACurrentMediaTime();
+        [_lru bringNodeToHead:node];
+        data = node->_extendedData;
+    }
+    id value = node ? node->_value : nil;
+    os_unfair_lock_unlock(&_lock);
+    *extendedData = data;
+    return value;
+}
+
 - (void)setObject:(nullable id)object forKey:(id)key {
     [self setObject:object forKey:key withCost:0];
 }
 
 - (void)setObject:(nullable id)object forKey:(id)key withCost:(NSUInteger)cost {
-    [self _setObject:object forKey:key cost:cost writeToken:nil];
+    // straight to the full version: another call in between costs about a tenth of a set
+    [self _setObject:object forKey:key extendedData:nil cost:cost version:NULL writeToken:nil releaseAfter:NULL];
 }
 
-- (void)_setObject:(nullable id)object forKey:(id)key cost:(NSUInteger)cost writeToken:(nullable NSObject *)token {
+- (void)_setObject:(nullable id)object
+             forKey:(id)key
+               cost:(NSUInteger)cost
+         writeToken:(nullable NSObject *)token
+      releaseAfter:(dispatch_block_t __strong *)release {
+    [self _setObject:object forKey:key extendedData:nil cost:cost version:NULL writeToken:token releaseAfter:release];
+}
+
+- (void)_setObject:(nullable id)object
+             forKey:(id)key
+       extendedData:(nullable NSData *)extendedData
+               cost:(NSUInteger)cost
+            version:(nullable const uint32_t *)version
+         writeToken:(nullable NSObject *)token
+      releaseAfter:(dispatch_block_t __strong *)release {
     if (!key) return;
     if (!object) {
-        [self removeObjectForKey:key];
+        [self _removeObjectForKey:key releaseAfter:release];
         return;
     }
     // Store an immutable copy of the key (like NSDictionary), so mutating the caller's key cannot corrupt
@@ -439,8 +621,10 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     // the limits are atomic properties set without the lock: read them through the getters, before the lock
     NSUInteger costLimit = self.costLimit, countLimit = self.countLimit;
     id oldValue = nil;
+    NSData *oldExtendedData = nil; // released outside the lock too: it may have a deallocator block
     _HJLinkedMapNode *evicted = nil;
     BOOL enqueueCostTrim = NO;
+    uint32_t current = version ? *version : atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
     _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     NSTimeInterval now = CACurrentMediaTime();
@@ -451,16 +635,28 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
         node->_time = now;
         oldValue = node->_value; // released below, outside the lock
         node->_value = object;
+        if (extendedData || node->_extendedData) { // rare: spares every other set the reference counting
+            oldExtendedData = node->_extendedData;
+            node->_extendedData = extendedData;
+        }
         [_lru bringNodeToHead:node];
     } else {
-        node = [_HJLinkedMapNode new];
+        node = _writes ? [_HJVersionedMapNode new] : [_HJLinkedMapNode new];
         node->_cost = cost;
         node->_time = now;
         node->_key = storedKey;
         node->_value = object;
+        if (extendedData) node->_extendedData = extendedData;
         [_lru insertNodeAtHead:node];
     }
     node->_writeToken = token;
+    node->_serial = ++_lastSerial;
+    if (_writes) {
+        _HJVersionedMapNode *versioned = (_HJVersionedMapNode *)node;
+        _HJMemoryKeyWrite *write = version ? nil : _writes[key];
+        versioned->_version = current;
+        versioned->_writeSerial = write ? write->serial : 0;
+    }
     enqueueCostTrim = [self _markCostTrimIfNeededLocked:costLimit];
     if (_lru->_totalCount > countLimit) {
         evicted = [_lru removeTailNode];
@@ -470,13 +666,22 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
     os_unfair_lock_unlock(&_lock);
     
     if (enqueueCostTrim) [self _enqueueCostTrim];
-    HJMemoryCacheReleaseObject(oldValue, releaseAsynchronously, releaseOnMainThread);
-    HJMemoryCacheReleaseObject(evicted, releaseAsynchronously, releaseOnMainThread);
+    if (release && (oldValue || evicted)) {
+        *release = ^{
+            HJMemoryCacheReleaseObject(oldValue, releaseAsynchronously, releaseOnMainThread);
+            HJMemoryCacheReleaseObject(oldExtendedData, releaseAsynchronously, releaseOnMainThread);
+            HJMemoryCacheReleaseObject(evicted, releaseAsynchronously, releaseOnMainThread);
+        };
+    } else {
+        HJMemoryCacheReleaseObject(oldValue, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheReleaseObject(oldExtendedData, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheReleaseObject(evicted, releaseAsynchronously, releaseOnMainThread);
+    }
 }
 
 // Call with _lock held. A queued trim uses the current limit when it runs.
 - (BOOL)_markCostTrimIfNeededLocked:(NSUInteger)costLimit {
-    if (_lru->_totalCost <= costLimit || _costTrimPending) return NO;
+    if (costLimit == NSUIntegerMax || _lru->_totalCost <= costLimit || _costTrimPending) return NO;
     _costTrimPending = YES;
     return YES;
 }
@@ -486,7 +691,8 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
         os_unfair_lock_lock(&self->_lock);
         self->_costTrimPending = NO; // a set that exceeds the limit during trimming can enqueue again
         os_unfair_lock_unlock(&self->_lock);
-        [self trimToCost:self.costLimit];
+        NSUInteger limit = self.costLimit;
+        if (limit != NSUIntegerMax) [self trimToCost:limit];
     });
 }
 
@@ -509,9 +715,38 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 }
 
 - (void)removeObjectForKey:(id)key {
+    [self _removeObjectForKey:key releaseAfter:NULL];
+}
+
+- (void)_removeObjectForKey:(id)key releaseAfter:(dispatch_block_t __strong *)release {
     if (!key) return;
     os_unfair_lock_lock(&_lock);
     _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    if (node) [_lru removeNode:node];
+    BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
+    BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
+    os_unfair_lock_unlock(&_lock);
+    if (release && node) {
+        *release = ^{ HJMemoryCacheReleaseObject(node, releaseAsynchronously, releaseOnMainThread); };
+    } else {
+        HJMemoryCacheReleaseObject(node, releaseAsynchronously, releaseOnMainThread);
+    }
+}
+
+- (uint64_t)_serialForKey:(id)key {
+    if (!key) return 0;
+    os_unfair_lock_lock(&_lock);
+    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    uint64_t serial = node ? node->_serial : 0;
+    os_unfair_lock_unlock(&_lock);
+    return serial;
+}
+
+- (void)_removeObjectForKey:(id)key serial:(uint64_t)serial {
+    if (!key || serial == 0) return;
+    os_unfair_lock_lock(&_lock);
+    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    if (node && node->_serial != serial) node = nil;
     if (node) [_lru removeNode:node];
     BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
     BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
@@ -520,9 +755,53 @@ static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronou
 }
 
 - (void)removeAllObjects {
+    dispatch_block_t release = [self _detachAllForRelease];
+    if (release) release();
+}
+
+- (dispatch_block_t)_detachAllForRelease {
     os_unfair_lock_lock(&_lock);
-    [_lru removeAll];
+    dispatch_block_t release = [self _detachAllLocked];
     os_unfair_lock_unlock(&_lock);
+    return release;
+}
+
+- (dispatch_block_t)_detachAllLocked {
+    CFMutableDictionaryRef oldDictionary = [_lru detachAll];
+    BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
+    BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
+    if (!oldDictionary) return nil;
+    return ^{ HJMemoryCacheReleaseDictionary(oldDictionary, releaseAsynchronously, releaseOnMainThread); };
+}
+
+- (void)_removeAllObjectsExceptForKeys:(NSArray *)keys {
+    [self _removeAllObjectsExceptForKeys:keys releaseAfter:NULL];
+}
+
+- (void)_removeAllObjectsExceptForKeys:(NSArray *)keys releaseAfter:(dispatch_block_t __strong *)release {
+    os_unfair_lock_lock(&_lock);
+    NSMutableArray<_HJLinkedMapNode *> *kept = [NSMutableArray new];
+    for (id key in keys) {
+        _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+        if (node) [kept addObject:node];
+    }
+    CFMutableDictionaryRef oldDictionary = [_lru detachAll];
+    BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
+    BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
+    // the least recently used first, so the order stays the same
+    [kept sortUsingComparator:^NSComparisonResult(_HJLinkedMapNode *a, _HJLinkedMapNode *b) {
+        return a->_time < b->_time ? NSOrderedAscending : (a->_time > b->_time ? NSOrderedDescending : NSOrderedSame);
+    }];
+    for (_HJLinkedMapNode *node in kept) {
+        node->_prev = node->_next = nil;
+        [_lru insertNodeAtHead:node];
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (release && oldDictionary) {
+        *release = ^{ HJMemoryCacheReleaseDictionary(oldDictionary, releaseAsynchronously, releaseOnMainThread); };
+    } else {
+        HJMemoryCacheReleaseDictionary(oldDictionary, releaseAsynchronously, releaseOnMainThread);
+    }
 }
 
 #pragma mark - Trim

@@ -44,7 +44,7 @@ mkdir "$WORK"
 echo "before: $BASE_REF ($BASE_SHA)   after: working tree   rounds: $ROUNDS   destination: $DEST"
 echo "work dir: $WORK"
 
-# The Example-Swift project refers to the package as ../../HJCache, so each copy lives in <side>/HJCache.
+# Keep both benchmark copies under the same package name.
 mkdir -p "$WORK/before/HJCache" "$WORK/after/HJCache"
 git archive "$BASE_REF" | tar -x -C "$WORK/before/HJCache"
 rsync -a --exclude .git --exclude 'Example/Pods' --exclude '.build' --exclude 'xcuserdata' "$REPO/" "$WORK/after/HJCache/"

@@ -34,6 +34,10 @@ static inline void HJTestConcurrently(size_t iterations, void (^block)(size_t i)
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 
+@interface HJCacheDeallocProbe : NSObject
+@property (nullable, nonatomic, copy) dispatch_block_t onDealloc;
+@end
+
 @interface HJCacheTestCase : XCTestCase
 
 /// A fresh, empty directory for every test. It is removed in tearDown.
@@ -50,6 +54,10 @@ static inline void HJTestConcurrently(size_t iterations, void (^block)(size_t i)
 
 /// Spins the run loop until `condition` is true or the timeout expires. Returns the final value of `condition`.
 - (BOOL)waitUntil:(BOOL (^)(void))condition timeout:(NSTimeInterval)timeout;
+
+/// Holds the lock between processes of the directory `path` (of a cache with `multiProcess`, which exists) on another
+/// thread, as another process that is changing it. Returns once it is held; it is given back after `seconds`.
+- (void)holdProcessLockOf:(NSString *)path forSeconds:(NSTimeInterval)seconds;
 
 /// Deterministic bytes.
 - (NSData *)dataOfLength:(NSUInteger)length seed:(uint8_t)seed;

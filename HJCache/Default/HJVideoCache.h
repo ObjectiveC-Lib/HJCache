@@ -21,7 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (strong, readonly) HJDiskCache *diskCache;
 /// How `setVideo:` stores a PHAsset. Default HJVideoAssetStorageMediumQuality (re-encoded, as in earlier versions).
-/// The file keeps the name `getFileNameForKey:` gives (`.mp4`) whatever its container (MP4 or QuickTime).
+/// The preferred filename has the `.mp4` extension for both MP4 and QuickTime containers.
 @property HJVideoAssetStorage assetStorage;
 
 #pragma mark - Initializer
@@ -29,6 +29,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)new UNAVAILABLE_ATTRIBUTE;
 - (instancetype)init UNAVAILABLE_ATTRIBUTE;
 - (nullable instancetype)initWithPath:(NSString *)path NS_DESIGNATED_INITIALIZER;
+/// `multiProcess` YES: an app and its extensions can use the directory (in an App Group container) at the same time; see
+/// HJKVStorage's initWithPath:type:multiProcess: for what that needs. nil when the directory is already open in this
+/// process without it.
+- (nullable instancetype)initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess NS_DESIGNATED_INITIALIZER;
 
 #pragma mark - Video Access Methods
 
@@ -48,6 +52,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// (nil video or path, asset not found, export and original file both unavailable) or the disk write failed (disk full,
 /// no permission, I/O error, storage not opened yet). A write that a later write or removal of the key (or a
 /// removeAll) replaced before it reached the disk is not a failure: YES.
+/// A write that failed changes nothing: the video stored before, or an earlier write still exporting, is kept.
 - (void)setVideo:(nullable PHAsset *)video
        videoData:(nullable NSData *)videoData
           forKey:(NSString *)key
@@ -64,7 +69,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)containsVideoForKey:(NSString *)key;
 
-- (NSData *)getVideoForKey:(NSString *)key;
+/// nil when there is no video.
+- (nullable NSData *)getVideoForKey:(NSString *)key;
 - (void)getVideoForKey:(NSString *)key withBlock:(void(^)(NSData * _Nullable video, HJCachesType type))block;
 
 - (nullable NSData *)getVideoDataForKey:(NSString *)key;
@@ -75,12 +81,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// video is small enough (up to the disk cache's `inlineThreshold`, 20KB by default) to be stored in the
 /// database. Use the get methods to read the video itself.
 - (nullable NSString *)getPathForKey:(NSString *)key;
+/// Preferred name for this key. Use getPathForKey: for the current file location.
 - (nullable NSString *)getFileNameForKey:(NSString *)key;
 /// Stored size in bytes of the video cached under `key` (file or database), 0 if absent.
 - (unsigned long long)getFileSizeForKey:(NSString *)key;
 
 /// First frame, at full size (a 4K video: a ~33MB bitmap). Prefer `getImageForVideo:maximumSize:`.
-+ (UIImage *)getImageForVideo:(NSURL *)videoURL;
+/// nil when it cannot be decoded.
++ (nullable UIImage *)getImageForVideo:(NSURL *)videoURL;
 /// First frame, scaled down while decoding to fit `maximumSize` (pixels, aspect ratio kept; CGSizeZero: full size).
 + (nullable UIImage *)getImageForVideo:(NSURL *)videoURL maximumSize:(CGSize)maximumSize;
 /// Frame at 2s, at full size, on a background queue; `completed` runs on the main queue. Fails for an asset that is

@@ -6,14 +6,28 @@
 //
 
 #import "HJDiskCache.h"
+#import "HJCacheObservation+Private.h"
 #import "HJKVStorage.h"
 #import <UIKit/UIKit.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <objc/runtime.h>
+#import <limits.h>
+#import <stdlib.h>
 #import <time.h>
 #import <pthread/pthread.h>
 #import <os/lock.h>
 #import <stdatomic.h>
+
+@interface HJKVStorage ()
+- (nullable id)_keyChanges;
+- (void)_startObserving;
+- (BOOL)_removeItemIfUnchanged:(HJKVStorageItem *)item;
+- (BOOL)_takeItemForKey:(NSString *)key copy:(BOOL (^)(HJKVStorageItem *item, NSString * _Nullable path))copy;
+- (BOOL)_valueFormatUnconfirmed;
+- (void)_confirmValueFormatWithItem:(HJKVStorageItem *)item;
+- (BOOL)_claimValueFormat:(int)format;
+- (void)_flushManifestWaitingAtMost:(NSTimeInterval)seconds;
+@end
 
 static const int extended_data_key;
 /// Marks the disk queue of an instance (value: the instance), see _readSync:.
@@ -42,7 +56,7 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
         str = "";
     }
     unsigned char r[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(str, (CC_LONG)strlen(str), r);
+    CC_MD5(str, (CC_LONG)[key lengthOfBytesUsingEncoding:NSUTF8StringEncoding], r);
     
     static NSCharacterSet *urlSyntax;
     static dispatch_once_t onceToken;
@@ -60,7 +74,7 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
         ext = key.pathExtension;
     }
     // File system has file name length limit, we need to check if ext is too long, we don't add it to the filename
-    if (ext.length > HJ_MAX_FILE_EXTENSION_LENGTH) {
+    if (ext.length > HJ_MAX_FILE_EXTENSION_LENGTH || (ext.length && [ext rangeOfString:@"\0"].location != NSNotFound)) {
         ext = nil;
     }
     
@@ -83,9 +97,10 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
  Order of writes of the wrappers that write the disk later (HJImageCache encodes, HJVideoCache exports)
  ------------------------------------------------------------------------------------------------------
  A write asks for its turn when it is called (`beginWriteForKey:`) and changes the disk later, possibly on another
- thread and after a later call already did (`endWrite:change:`). The last write asked for must win:
+ thread and after a later call already did (`endWrite:change:`). The last write asked for that succeeds must win:
  - per key, every write takes a sequence number when asked for; its disk change runs under a per-key mutex and is
-   skipped if a later write of the key was asked for meanwhile (that one does the disk);
+   skipped if a later write of the key has changed the disk already. One that is still pending does not count: it may
+   yet fail, and an earlier write must not be lost to one that stored nothing. If it succeeds, it lands over this one;
  - a removeAll bumps an epoch: a key change asked for before it is skipped. Key changes hold `_allLock` for reading,
    the removeAll's wipe holds it for writing, so an older key change in flight cannot land after the wipe.
  Writes of different keys run concurrently. No lock is held while the caller's code outside `change` runs.
@@ -93,7 +108,7 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
 @interface _HJDiskWriteEntry : NSObject {
 @public
     pthread_mutex_t mutex; // held during the disk change
-    uint64_t latest;       // sequence number of the last write asked for (`_lock` of the order)
+    uint64_t landed;       // highest sequence number of a write that changed the disk (`mutex`)
     NSUInteger users;      // writes asked for and not ended (`_lock` of the order)
 }
 @end
@@ -122,8 +137,9 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
 
 @interface _HJDiskWriteOrder : NSObject
 - (_HJDiskWriteTicket *)beginWriteForKey:(NSString *)key;
-- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(nullable void (^)(void))change;
+- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(nullable BOOL (^)(void))change;
 - (void)removeAllWithChange:(void (^)(void))change;
+- (void)removeAllWithPrepare:(nullable void (^)(void))prepare change:(nullable void (^)(void))change;
 @end
 
 @implementation _HJDiskWriteOrder {
@@ -158,25 +174,25 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
     }
     entry->users++;
     ticket->sequence = ++_sequence;
-    entry->latest = ticket->sequence;
     ticket->epoch = _epoch;
     ticket->entry = entry;
     os_unfair_lock_unlock(&_lock);
     return ticket;
 }
 
-/// Runs `change` (the disk change) unless a later write of the key, or a removeAll, was asked for since the ticket
-/// was taken; then ends the ticket. `change` nil only ends it.
-- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(void (^)(void))change {
+/// Runs `change` (the disk change; returns whether it was made) unless a later write of the key has changed the disk, or
+/// a removeAll was asked for, since the ticket was taken; then ends the ticket. `change` nil (nothing to store) only
+/// ends it. The entry lives as long as a write of the key is pending, so `landed` is there for every earlier one.
+- (void)endWrite:(_HJDiskWriteTicket *)ticket change:(BOOL (^)(void))change {
     if (!ticket || atomic_exchange(&ticket->ended, true)) return;
     _HJDiskWriteEntry *entry = ticket->entry;
     if (change) {
         pthread_mutex_lock(&entry->mutex);
         pthread_rwlock_rdlock(&_allLock);
         os_unfair_lock_lock(&_lock);
-        BOOL current = entry->latest == ticket->sequence && _epoch == ticket->epoch;
+        BOOL sameEpoch = _epoch == ticket->epoch;
         os_unfair_lock_unlock(&_lock);
-        if (current) change();
+        if (sameEpoch && ticket->sequence > entry->landed && change()) entry->landed = ticket->sequence;
         pthread_rwlock_unlock(&_allLock);
         pthread_mutex_unlock(&entry->mutex);
     }
@@ -187,44 +203,138 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
 
 /// A removeAll, now: every key change asked for before it is skipped, none lands after `change`.
 - (void)removeAllWithChange:(void (^)(void))change {
+    [self removeAllWithPrepare:nil change:change];
+}
+
+/// `prepare` runs once no key change is in flight, before the epoch moves: a lock that the caller of a write needs is
+/// taken there, not around this call, which would hold it while waiting for the disk.
+- (void)removeAllWithPrepare:(void (^)(void))prepare change:(void (^)(void))change {
+    // A ticket from the new epoch must wait for the wipe before it can land.
+    pthread_rwlock_wrlock(&_allLock);
+    if (prepare) prepare();
     os_unfair_lock_lock(&_lock);
     _epoch++;
     os_unfair_lock_unlock(&_lock);
-    pthread_rwlock_wrlock(&_allLock);
     if (change) change();
     pthread_rwlock_unlock(&_allLock);
 }
 
 @end
 
-/// Weak references to all instances, by path: one instance (one HJKVStorage) per directory.
-/// The lock is held from the lookup until the new instance is registered, so two threads creating a cache
-/// for the same path at the same time get the same instance (two storages on one directory would corrupt it).
+/// Weak references to all instances, one per directory, so one HJKVStorage (see _HJInstanceKeyForPath).
 static NSMapTable *_globalInstances;
-static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER; // for the tables alone, never while a storage opens
+
+/// Held from the lookup of a directory until the new instance is registered, so two threads creating a cache for the same
+/// path at the same time get the same instance (two storages on one directory would corrupt it). One per directory:
+/// opening can take long (a damaged database is rebuilt, another process is waited for), which concerns no other one.
+@interface _HJOpeningLock : NSObject {
+@public
+    pthread_mutex_t mutex;
+    NSUInteger users; // _globalInstancesLock
+}
+@end
+@implementation _HJOpeningLock
+- (instancetype)init {
+    self = [super init];
+    pthread_mutex_init(&mutex, NULL);
+    return self;
+}
+- (void)dealloc {
+    pthread_mutex_destroy(&mutex);
+}
+@end
+static NSMutableDictionary<NSString *, _HJOpeningLock *> *_openingLocks; // the directories being looked up or opened
+
+static _HJOpeningLock *_HJLockOpening(NSString *instanceKey) {
+    pthread_mutex_lock(&_globalInstancesLock);
+    if (!_openingLocks) _openingLocks = [NSMutableDictionary new];
+    _HJOpeningLock *opening = _openingLocks[instanceKey];
+    if (!opening) _openingLocks[instanceKey] = opening = [_HJOpeningLock new];
+    opening->users++;
+    pthread_mutex_unlock(&_globalInstancesLock);
+    pthread_mutex_lock(&opening->mutex);
+    return opening;
+}
+
+static void _HJUnlockOpening(_HJOpeningLock *opening, NSString *instanceKey) {
+    pthread_mutex_unlock(&opening->mutex);
+    pthread_mutex_lock(&_globalInstancesLock);
+    if (--opening->users == 0) [_openingLocks removeObjectForKey:instanceKey];
+    pthread_mutex_unlock(&_globalInstancesLock);
+}
+
+/// The key of `path` in _globalInstances: the directory it leads to now, however it is spelled (trailing slash, "/./",
+/// symlink). The directory is created if it does not exist. HJKVStorage stays at that path too: see `_root` there, and
+/// "Directory replaced" for one that is deleted or replaced while it is open.
+static NSString *_HJInstanceKeyForPath(NSString *path) {
+    char real[PATH_MAX];
+    if (!realpath(path.fileSystemRepresentation, real)) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:NULL];
+        if (!realpath(path.fileSystemRepresentation, real)) return path; // HJKVStorage fails, and says why
+    }
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:real length:strlen(real)];
+}
 
 @implementation HJDiskCache {
     HJKVStorage *_kv;
     pthread_mutex_t _lock;
+    NSTimeInterval _autoTrimInterval; // _lock
+    uint64_t _autoTrimGeneration; // counts the changes of the interval (_lock)
     dispatch_queue_t _queue;
     /// A limit trim dispatched by a write has not started yet (guarded by `_lock`).
     BOOL _limitTrimPending;
     /// Order of the writes of the wrappers that share this instance (see "Write order").
     _HJDiskWriteOrder *_writeOrder;
+    /// Live wrapper of each kind that shares its instance (see `_sharedWrapper:kind:`; values weak, guarded by `_lock`).
+    NSMapTable<NSString *, id> *_wrappers;
     /// Format of the values, as claimed by the wrappers (see `_claimFormat:fileNameBlock:`; guarded by `_lock`).
     int _format;
 }
 
 #pragma mark - Private
 
-- (void)_trimRecursively {
-    __weak typeof (self) _self = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_autoTrimInterval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+/// The auto trim: a round every `autoTrimInterval`. A new interval starts a new chain of rounds; the round that waits for
+/// the old one finds another generation and ends its chain.
+- (void)_scheduleAutoTrimForGeneration:(uint64_t)generation {
+    pthread_mutex_lock(&_lock);
+    NSTimeInterval interval = _autoTrimInterval;
+    BOOL current = generation == _autoTrimGeneration;
+    pthread_mutex_unlock(&_lock);
+    // off: 0, negative, NaN, or longer than dispatch_time can tell
+    if (!current || !(interval > 0) || interval >= (double)(INT64_MAX / NSEC_PER_SEC)) return;
+    interval = MAX(interval, 0.01);
+    __weak typeof(self) _self = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
         __strong typeof(_self) self = _self;
-        if (!self) return;
+        if (![self _isAutoTrimGeneration:generation]) return;
         [self _trimInBackground];
-        [self _trimRecursively];
+        [self _scheduleAutoTrimForGeneration:generation];
     });
+}
+
+- (BOOL)_isAutoTrimGeneration:(uint64_t)generation {
+    pthread_mutex_lock(&_lock);
+    BOOL current = generation == _autoTrimGeneration;
+    pthread_mutex_unlock(&_lock);
+    return current;
+}
+
+- (NSTimeInterval)autoTrimInterval {
+    pthread_mutex_lock(&_lock);
+    NSTimeInterval interval = _autoTrimInterval;
+    pthread_mutex_unlock(&_lock);
+    return interval;
+}
+
+- (void)setAutoTrimInterval:(NSTimeInterval)autoTrimInterval {
+    pthread_mutex_lock(&_lock);
+    BOOL changed = autoTrimInterval != _autoTrimInterval;
+    _autoTrimInterval = autoTrimInterval;
+    if (changed) _autoTrimGeneration++;
+    uint64_t generation = _autoTrimGeneration;
+    pthread_mutex_unlock(&_lock);
+    if (changed) [self _scheduleAutoTrimForGeneration:generation];
 }
 
 - (void)_trimInBackground {
@@ -317,23 +427,31 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
 
 - (NSString *)_filenameForKey:(NSString *)key {
     NSString *filename = nil;
-    if (_customFileNameBlock)  filename = _customFileNameBlock(key);
+    NSString *(^customName)(NSString *) = self.customFileNameBlock;
+    if (customName) filename = [customName(key) copy];
     if (!filename) filename = _HJFileNameForKey(key);
     return filename;
 }
 
 - (void)_appDidEnterBackground {
-    [_kv flushManifest];
+    // the main thread does not wait for another process
+    if (_multiProcess) [_kv _flushManifestWaitingAtMost:0];
+    else [_kv flushManifest];
 }
 
 - (void)_appWillBeTerminated {
     // `_kv` is read without a lock by the accessors, so it is kept (not set to nil) here.
-    [_kv flushManifest];
+    // What is not merged is merged later: not worth the app being killed for a slow end.
+    if (_multiProcess) [_kv _flushManifestWaitingAtMost:1];
+    else [_kv flushManifest];
 }
 
 - (void)_writeAsync:(dispatch_block_t)block {
     // writes are barriers: they keep their order, and a read queued after a write sees it
-    dispatch_barrier_async(_queue, block);
+    // its own pool: a busy queue may drain its pool only after many blocks, keeping their archived data until then
+    dispatch_barrier_async(_queue, ^{
+        @autoreleasepool { block(); }
+    });
 }
 
 - (void)_readAsync:(dispatch_block_t)block {
@@ -383,9 +501,27 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
     return [self initWithPath:path storageType:type inlineThreshold:1024 * 20]; // 20KB
 }
 
+// Both initializers are designated, and none calls the other: a Swift subclass that overrides only the older one has a
+// stub for the other that traps.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-designated-initializers"
 - (nullable instancetype)initWithPath:(NSString *)path
                           storageType:(HJKVStorageType)type
                       inlineThreshold:(NSUInteger)threshold {
+    return [self _initWithPath:path storageType:type inlineThreshold:threshold multiProcess:NO];
+}
+
+- (nullable instancetype)initWithPath:(NSString *)path
+                          storageType:(HJKVStorageType)type
+                      inlineThreshold:(NSUInteger)threshold
+                         multiProcess:(BOOL)multiProcess {
+    return [self _initWithPath:path storageType:type inlineThreshold:threshold multiProcess:multiProcess];
+}
+
+- (nullable instancetype)_initWithPath:(NSString *)path
+                           storageType:(HJKVStorageType)type
+                       inlineThreshold:(NSUInteger)threshold
+                          multiProcess:(BOOL)multiProcess {
     self = [super init];
     if (!self) return nil;
     
@@ -397,13 +533,20 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
     }
     if (path.length == 0) return nil;
     
+    NSString *instanceKey = _HJInstanceKeyForPath(path);
+    _HJOpeningLock *opening = _HJLockOpening(instanceKey);
     pthread_mutex_lock(&_globalInstancesLock);
     if (!_globalInstances) {
         _globalInstances = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsCopyIn valueOptions:NSPointerFunctionsWeakMemory capacity:0];
     }
-    HJDiskCache *globalCache = [_globalInstances objectForKey:path];
+    HJDiskCache *globalCache = [_globalInstances objectForKey:instanceKey];
+    pthread_mutex_unlock(&_globalInstancesLock);
     if (globalCache) {
-        pthread_mutex_unlock(&_globalInstancesLock);
+        _HJUnlockOpening(opening, instanceKey);
+        if (multiProcess && !globalCache.multiProcess) {
+            NSLog(@"HJDiskCache: a cache for %@ is open for this process alone: it cannot be shared with others.", path);
+            return nil;
+        }
         if (globalCache->_kv.type != type || globalCache.inlineThreshold != threshold) {
             NSLog(@"HJDiskCache: a cache for %@ already exists with storage type %lu, inline threshold %lu; "
                   "the requested type %lu, threshold %lu are ignored.", path,
@@ -412,19 +555,21 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
         }
         return globalCache;
     }
-    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:type];
+    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:type multiProcess:multiProcess];
     if (!kv) {
-        pthread_mutex_unlock(&_globalInstancesLock);
+        _HJUnlockOpening(opening, instanceKey);
         return nil;
     }
     _kv = kv;
     _path = path.copy;
+    _multiProcess = multiProcess;
 
     pthread_mutex_init(&_lock, NULL);
     _queue = dispatch_queue_create("com.hj.cache.disk", DISPATCH_QUEUE_CONCURRENT);
     dispatch_queue_set_specific(_queue, kHJDiskCacheQueueKey, (__bridge void *)self, NULL);
     _inlineThreshold = threshold;
     _writeOrder = [_HJDiskWriteOrder new];
+    _wrappers = [NSMapTable strongToWeakObjectsMapTable];
     
     _countLimit = NSUIntegerMax;
     _costLimit = NSUIntegerMax;
@@ -432,15 +577,30 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
     _freeDiskSpaceLimit = 0;
     _autoTrimInterval = 60;
     // registered only once fully set up: another thread may use it as soon as the lock is released
-    [_globalInstances setObject:self forKey:_path];
+    pthread_mutex_lock(&_globalInstancesLock);
+    [_globalInstances setObject:self forKey:instanceKey];
     pthread_mutex_unlock(&_globalInstancesLock);
+    _HJUnlockOpening(opening, instanceKey);
     
-    [self _trimRecursively];
+    [self _scheduleAutoTrimForGeneration:0];
     
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(_appWillBeTerminated) name:UIApplicationWillTerminateNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(_appDidEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
     
     return self;
+}
+#pragma clang diagnostic pop
+
+/// See HJMemoryCache+Private.h. nil with one process.
+- (nullable id)_keyChanges {
+    return [_kv _keyChanges];
+}
+
+- (nullable HJCacheObservation *)observeKeys:(NSArray<NSString *> *)keys changeHandler:(void (^)(NSArray<NSString *> *))handler {
+    id<HJKeyChanges> changes = [_kv _keyChanges];
+    if (!changes || keys.count == 0 || !handler) return nil;
+    [_kv _startObserving];
+    return [[HJCacheObservation alloc] _initWithCache:self keys:keys changes:changes handler:handler];
 }
 
 #pragma mark - Access Methods
@@ -451,10 +611,9 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
 }
 
 - (void)containsObjectForKey:(NSString *)key withBlock:(void(^)(NSString *key, BOOL contains))block {
+    key = [key copy];
     if (!block) return;
-    __weak typeof (self) _self = self;
     [self _readAsync:^{
-        __strong typeof (_self) self = _self;
         BOOL contains = [self containsObjectForKey:key];
         block(key, contains);
     }];
@@ -466,6 +625,16 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
 
 /// objectForKey:, also giving the size in bytes of the stored (archived) value. Used by HJCommonCache as the memory cost.
 - (nullable id)_objectForKey:(NSString *)key valueSize:(nullable NSUInteger *)valueSize {
+    return [self _objectForKey:key valueSize:valueSize extendedData:NULL];
+}
+
+- (nullable id<NSCoding>)objectForKey:(NSString *)key extendedData:(NSData * _Nullable * _Nonnull)data {
+    return [self _objectForKey:key valueSize:NULL extendedData:data];
+}
+
+- (nullable id)_objectForKey:(NSString *)key valueSize:(nullable NSUInteger *)valueSize
+                extendedData:(NSData * _Nullable * _Nullable)data {
+    if (data) *data = nil;
     if (valueSize) *valueSize = 0;
     if (!key) return nil;
     // the file is read without holding any cache-wide lock
@@ -473,8 +642,10 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
     if (!item.value) return nil;
     
     id object = nil;
-    if (_customUnarchiveBlock) {
-        object = _customUnarchiveBlock(item.value);
+    // read once, through the atomic property: another thread may replace the block during the read
+    id (^unarchive)(NSData *) = self.customUnarchiveBlock;
+    if (unarchive) {
+        object = unarchive(item.value);
     } else {
         NSError *error;
         NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:item.value error:&error];
@@ -484,12 +655,18 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
             if (self.errorLogsEnabled) NSLog(@"NSKeyedUnarchiver unarchive failed with error: %@", error);
         }
     }
-    if (!object && !_customUnarchiveBlock) {
-        // corrupted entry: evict it, otherwise it stays as a permanent miss
-        [self removeObjectForKey:key];
+    if (!object && !unarchive) {
+        // corrupted entry: evict it, otherwise it stays as a permanent miss. Only this version of it: the key may
+        // have been written again while this value was being unarchived.
+        [_kv _removeItemIfUnchanged:item];
         return nil;
     }
-    if (object && item.extendedData) {
+    // after a damaged database lost its format mark (see HJKVStorage "Damaged database")
+    if (object && !unarchive && [_kv _valueFormatUnconfirmed]) [_kv _confirmValueFormatWithItem:item];
+    if (data) {
+        if (object) *data = item.extendedData;
+    } else if (object) {
+        // Legacy association follows the last read, including a read without metadata.
         [HJDiskCache setExtendedData:item.extendedData toObject:object];
     }
     if (object && valueSize) *valueSize = item.value.length;
@@ -497,10 +674,9 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
 }
 
 - (void)objectForKey:(NSString *)key withBlock:(void(^)(NSString *key, id<NSCoding> _Nullable object))block {
+    key = [key copy];
     if (!block) return;
-    __weak typeof(self) _self = self;
     [self _readAsync:^{
-        __strong typeof(_self) self = _self;
         id<NSCoding> object = [self objectForKey:key];
         block(key, object);
     }];
@@ -508,36 +684,27 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
 
 
 - (void)setObject:(id)object forKey:(NSString *)key {
-    (void)[self _setObject:object forKey:key];
+    (void)[self storeObject:object forKey:key];
 }
 
-/// setObject:forKey:. Returns the size in bytes of the stored (archived) value; 0 if nothing was stored
-/// (nil object: the entry is removed; not archivable; error).
-- (NSUInteger)_setObject:(nullable id)object forKey:(NSString *)key {
-    if (!key) return 0;
-    if (!object) {
-        [self removeObjectForKey:key];
-        return 0;
-    }
-    NSData *extendedData = nil;
-    NSData *value = [self _archivedValueForObject:object extendedData:&extendedData];
-    if (!value) return 0;
-    return [self _storeArchivedValue:value extendedData:extendedData forKey:key] ? value.length : 0;
+- (BOOL)storeObject:(nullable id<NSCoding>)object forKey:(NSString *)key extendedData:(nullable NSData *)data {
+    if (!key) return NO;
+    if (!object) return [_kv removeItemForKey:key];
+    NSData *extendedData = [data copy];
+    NSData *value = [self _archiveObject:object];
+    if (!value) return NO;
+    NSString *filename = [self _customFilenameForKey:key size:value.length];
+    return [self _storeArchivedValue:value extendedData:extendedData forKey:key filename:filename];
 }
 
-/// The archived value of `object` (customArchiveBlock or NSKeyedArchiver) and its extended data; nil if it
-/// cannot be stored. Has no side effect: HJCommonCache archives first, to know the memory cost of a sync set.
-- (nullable NSData *)_archivedValueForObject:(id)object extendedData:(NSData * _Nullable * _Nonnull)extendedDataOut {
-    *extendedDataOut = nil;
-    if (!object) return nil;
+- (nullable NSData *)_archiveObject:(id)object {
     if (![object conformsToProtocol:@protocol(NSCoding)]) return nil;
-    
-    NSData *extendedData = [HJDiskCache getExtendedDataFromObject:object];
-    if (extendedData) if (![extendedData conformsToProtocol:@protocol(NSCoding)]) return nil;
-    
+
     NSData *value = nil;
-    if (_customArchiveBlock) {
-        value = _customArchiveBlock(object);
+    NSData *(^archive)(id) = self.customArchiveBlock;
+    if (archive) {
+        // A later call may reuse the encoder's scratch buffer while this write is deferred.
+        value = [archive(object) copy];
     } else {
         NSError *error;
         value = [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:&error];
@@ -545,34 +712,47 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER;
             if (self.errorLogsEnabled) NSLog(@"NSKeyedArchiver archive failed with error: %@", error);
         }
     }
-    if (value) *extendedDataOut = extendedData;
     return value;
 }
 
-/// Stores a value from `_archivedValueForObject:extendedData:`. Returns NO on error.
-- (BOOL)_storeArchivedValue:(NSData *)value extendedData:(nullable NSData *)extendedData forKey:(NSString *)key {
-    if (!key || !value) return NO;
-    NSString *filename = [self _filenameForKey:key size:value.length];
+/// `filename`: from `_customFilenameForKey:size:`, which the caller calls before entering the ordered write's critical
+/// section. nil: the generated name (no user code), made only here, so a write that is skipped does not pay for it.
+- (BOOL)_storeArchivedValue:(NSData *)value extendedData:(nullable NSData *)extendedData
+                     forKey:(NSString *)key filename:(nullable NSString *)filename {
+    if (!key || !value.length) return NO;
+    if (!filename && [self _usesFileForSize:value.length]) filename = _HJFileNameForKey(key);
     // the bytes are written outside of the storage lock, then registered
     BOOL ok = [_kv saveItemWithKey:key value:value filename:filename extendedData:extendedData];
     if (ok) [self _trimToLimitsAfterWrite];
     return ok;
 }
 
-/// Named file for values larger than the inline threshold, nil (generated name) otherwise.
+/// Whether a value of `size` bytes is stored as a file (larger than the inline threshold).
+- (BOOL)_usesFileForSize:(unsigned long long)size {
+    return _kv.type != HJKVStorageTypeSQLite && size > _inlineThreshold;
+}
+
+/// Named file for values larger than the inline threshold, nil otherwise.
 - (nullable NSString *)_filenameForKey:(NSString *)key size:(unsigned long long)size {
-    if (_kv.type == HJKVStorageTypeSQLite) return nil;
-    if (size <= _inlineThreshold) return nil;
-    return [self _filenameForKey:key];
+    return [self _usesFileForSize:size] ? [self _filenameForKey:key] : nil;
+}
+
+/// The name customFileNameBlock gives a value stored as a file; nil without a block, or when it gives none.
+/// Runs user code: call it without holding a lock.
+- (nullable NSString *)_customFilenameForKey:(NSString *)key size:(unsigned long long)size {
+    if (![self _usesFileForSize:size]) return nil;
+    NSString *(^customName)(NSString *) = self.customFileNameBlock;
+    return customName ? [customName(key) copy] : nil;
 }
 
 /*
  Wrappers of one path
  --------------------
- There is one instance per path, so every wrapper of a path (HJCommonCache, HJImageCache, HJVideoCache, the
+ There is one instance per directory, so every wrapper of a path (HJCommonCache, HJImageCache, HJVideoCache, the
  buckets of HJResourceCache, the SDWebImage disk cache) shares it, its limits and its blocks. Two formats exist:
  archived objects (HJCommonCache) and values stored as is (the others). A wrapper claims the format when it is
- created. The first raw wrapper installs pass-through archive blocks (and its file name block) only if none are
+ created; it is kept in the database (see "Value format" in HJKVStorage.m), so it also holds after the instance is
+ gone. The first raw wrapper installs pass-through archive blocks (and its file name block) only if none are
  set, for code that reads `diskCache` directly; the wrappers themselves read and write the stored bytes through
  the private methods, never through the blocks, so a block set later by someone else cannot break them.
  A wrapper of the other format is refused (its init returns nil): HJCommonCache would delete the raw entries it
@@ -587,7 +767,11 @@ static const int kHJDiskFormatRaw = 2;
     int result;
     BOOL foreignBlocks = NO;
     pthread_mutex_lock(&_lock);
-    if (_format == 0) {
+    int current = _format;
+    if (_format == 0 && ![_kv _claimValueFormat:format]) {
+        result = -1; // claimed by a cache that is gone
+        current = format == kHJDiskFormatRaw ? kHJDiskFormatArchived : kHJDiskFormatRaw;
+    } else if (_format == 0) {
         _format = format;
         result = 1;
         if (format == kHJDiskFormatRaw) {
@@ -602,7 +786,6 @@ static const int kHJDiskFormatRaw = 2;
     } else {
         result = _format == format ? 0 : -1;
     }
-    int current = _format;
     pthread_mutex_unlock(&_lock);
     if (result < 0) {
         NSLog(@"HJDiskCache: %@ is already used to store %@; a cache storing %@ cannot share it. Use another path.",
@@ -612,6 +795,23 @@ static const int kHJDiskFormatRaw = 2;
         NSLog(@"HJDiskCache: %@ already has custom archive blocks; they are kept (the raw data caches do not use them).", _path);
     }
     return result;
+}
+
+/// One live wrapper of a kind (HJCommonCache, HJImageCache: they have a memory tier, which two instances would let
+/// drift apart) per directory. Called at the end of the wrapper's init, fully set up: returns `wrapper` once
+/// registered, or the live one to return instead. nil (init fails) when the live one is not of the class asked for:
+/// a subclass's init would go on with an object that lacks its methods and instance variables.
+- (nullable id)_sharedWrapper:(id)wrapper kind:(Class)kind {
+    NSString *name = NSStringFromClass(kind);
+    pthread_mutex_lock(&_lock);
+    id existing = [_wrappers objectForKey:name];
+    if (!existing) [_wrappers setObject:wrapper forKey:name];
+    pthread_mutex_unlock(&_lock);
+    if (!existing) return wrapper;
+    if ([existing isKindOfClass:[wrapper class]]) return existing;
+    NSLog(@"HJDiskCache: %@ is already open as %@; it cannot be opened as %@ at the same time. Use another path, or open the subclass first.",
+          _path, [existing class], [wrapper class]);
+    return nil;
 }
 
 /// Order of the writes of HJImageCache / HJVideoCache on this instance (shared by every wrapper of the path).
@@ -631,6 +831,13 @@ static const int kHJDiskFormatRaw = 2;
 - (nullable HJKVStorageItem *)_itemForKey:(NSString *)key {
     if (!key) return nil;
     return [_kv getItemForKey:key];
+}
+
+/// Moves an entry elsewhere: `copy` stores it, then it is removed unless it was written meanwhile (see HJKVStorage).
+/// Used by HJResourceCache.
+- (BOOL)_takeItemForKey:(NSString *)key copy:(BOOL (^)(HJKVStorageItem *item, NSString * _Nullable path))copy {
+    if (!key) return NO;
+    return [_kv _takeItemForKey:key copy:copy];
 }
 
 /// Replaces the extended data of an existing entry without rewriting its value. NO when there is no entry.
@@ -674,12 +881,11 @@ static const int kHJDiskFormatRaw = 2;
 
 /// Like `_filenameForKey:size:`, with the caller's file name instead of the generated one (when it is usable).
 - (nullable NSString *)_filenameForKey:(NSString *)key size:(unsigned long long)size preferred:(nullable NSString *)preferred {
-    if (_kv.type == HJKVStorageTypeSQLite) return nil;
-    if (size <= _inlineThreshold) return nil;
+    if (![self _usesFileForSize:size]) return nil;
     static NSCharacterSet *separators;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        separators = [NSCharacterSet characterSetWithCharactersInString:@"/\\:"];
+        separators = [NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"];
     });
     BOOL usable = preferred.length > 0 && preferred.length <= 255 && ![preferred hasPrefix:@"."] &&
                   [preferred rangeOfCharacterFromSet:separators].location == NSNotFound;
@@ -709,25 +915,23 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)setObject:(nullable id<NSCoding>)object forKey:(NSString *)key withBlock:(void(^)(void))block {
-    __weak typeof(self) _self = self;
-    [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
-        [self setObject:object forKey:key];
-        if (block) block();
-    }];
+    [self storeObject:object forKey:key completion:block ? ^(BOOL stored) { block(); } : nil];
 }
 
 - (BOOL)storeObject:(nullable id<NSCoding>)object forKey:(NSString *)key {
-    if (!key) return NO;
-    if (!object) return [_kv removeItemForKey:key];
-    return [self _setObject:object forKey:key] > 0;
+    NSData *data = object ? [HJDiskCache getExtendedDataFromObject:object] : nil;
+    if (data && ![data isKindOfClass:[NSData class]]) return NO;
+    return [self storeObject:object forKey:key extendedData:data];
 }
 
 - (void)storeObject:(nullable id<NSCoding>)object forKey:(NSString *)key completion:(void(^)(BOOL stored))completion {
-    __weak typeof(self) _self = self;
+    key = [key copy];
+    // The same object can be submitted again with another association before this barrier runs.
+    NSData *data = object ? [HJDiskCache getExtendedDataFromObject:object] : nil;
+    BOOL storable = !data || [data isKindOfClass:[NSData class]];
+    NSData *snapshot = storable ? [data copy] : nil;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
-        BOOL stored = [self storeObject:object forKey:key];
+        BOOL stored = storable && [self storeObject:object forKey:key extendedData:snapshot];
         if (completion) completion(stored);
     }];
 }
@@ -746,9 +950,8 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)removeObjectForKey:(NSString *)key withBlock:(void(^)(NSString *key))block {
-    __weak typeof(self) _self = self;
+    key = [key copy];
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
         [self removeObjectForKey:key];
         if (block) block(key);
     }];
@@ -760,10 +963,8 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)removeObjectsForKeys:(NSArray<NSString *> *)keys withBlock:(void(^)(void))block {
-    NSArray *copied = [keys copy];
-    __weak typeof(self) _self = self;
+    NSArray *copied = keys ? [[NSArray alloc] initWithArray:keys copyItems:YES] : nil;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
         [self removeObjectsForKeys:copied];
         if (block) block();
     }];
@@ -774,9 +975,7 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)removeAllObjectsWithBlock:(void(^)(void))block {
-    __weak typeof(self) _self = self;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
         [self removeAllObjects];
         if (block) block();
     }];
@@ -784,13 +983,7 @@ static const int kHJDiskFormatRaw = 2;
 
 - (void)removeAllObjectsWithProgressBlock:(nullable void(^)(int removedCount, int totalCount))progress
                                  endBlock:(nullable void(^)(BOOL error))end {
-    __weak typeof(self) _self = self;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
-        if (!self) {
-            if (end) end(YES);
-            return;
-        }
         [self->_kv removeAllItemsWithProgressBlock:progress endBlock:end];
     }];
 }
@@ -807,9 +1000,7 @@ static const int kHJDiskFormatRaw = 2;
 
 - (void)totalCountWithBlock:(void(^)(NSInteger totalCount))block {
     if (!block) return;
-    __weak typeof(self) _self = self;
     [self _readAsync:^{
-        __strong typeof(_self) self = _self;
         NSInteger totalCount = [self totalCount];
         block(totalCount);
     }];
@@ -821,9 +1012,7 @@ static const int kHJDiskFormatRaw = 2;
 
 - (void)totalCostWithBlock:(void(^)(NSInteger totalCost))block {
     if (!block) return;
-    __weak typeof(self) _self = self;
     [self _readAsync:^{
-        __strong typeof(_self) self = _self;
         NSInteger totalCost = [self totalCost];
         block(totalCost);
     }];
@@ -836,9 +1025,7 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)trimToCount:(NSUInteger)count withBlock:(void(^)(void))block {
-    __weak typeof(self) _self = self;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
         [self trimToCount:count];
         if (block) block();
     }];
@@ -849,9 +1036,7 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)trimToCost:(NSUInteger)cost withBlock:(void(^)(void))block {
-    __weak typeof(self) _self = self;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
         [self trimToCost:cost];
         if (block) block();
     }];
@@ -862,9 +1047,7 @@ static const int kHJDiskFormatRaw = 2;
 }
 
 - (void)trimToAge:(NSTimeInterval)age withBlock:(void(^)(void))block {
-    __weak typeof(self) _self = self;
     [self _writeAsync:^{
-        __strong typeof(_self) self = _self;
         [self trimToAge:age];
         if (block) block();
     }];
@@ -879,7 +1062,7 @@ static const int kHJDiskFormatRaw = 2;
 
 + (void)setExtendedData:(nullable NSData *)extendedData toObject:(id)object {
     if (!object) return;
-    objc_setAssociatedObject(object, &extended_data_key, extendedData, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(object, &extended_data_key, extendedData, OBJC_ASSOCIATION_RETAIN);
 }
 
 - (NSString *)description {

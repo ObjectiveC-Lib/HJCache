@@ -17,6 +17,23 @@
 }
 @end
 
+/// Counts the rounds of the auto trim.
+@interface HJCountingTrimMemoryCache : HJMemoryCache
+@property (readonly) NSInteger trims;
+@end
+@interface HJMemoryCache (AutoTrim)
+- (void)_trimInBackground;
+@end
+@implementation HJCountingTrimMemoryCache {
+    atomic_long _trims;
+}
+- (NSInteger)trims { return atomic_load(&_trims); }
+- (void)_trimInBackground {
+    atomic_fetch_add(&_trims, 1);
+    [super _trimInBackground];
+}
+@end
+
 /// Runs block(0..<iterations) on 4 worker threads and waits. Like dispatch_apply, but built on
 /// dispatch_group_async, which Thread Sanitizer models fully (it reports false races on the block
 /// captures of dispatch_apply).
@@ -31,10 +48,42 @@ static void HJConcurrently(size_t iterations, void (^block)(size_t i)) {
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 
+@interface HJMemoryCache ()
+- (void)_removeAllObjectsExceptForKeys:(NSArray *)keys;
+@end
+
 @interface HJMemoryCacheTests : HJCacheTestCase
 @end
 
 @implementation HJMemoryCacheTests
+
+- (void)testSynchronousClearingAllowsValuesToReenterTheCache {
+    for (NSUInteger mode = 0; mode < 4; mode++) {
+        HJMemoryCache *cache = [HJMemoryCache new];
+        cache.releaseAsynchronously = NO;
+        cache.releaseOnMainThread = NO;
+        __weak HJMemoryCache *weakCache = cache;
+        @autoreleasepool {
+            HJMemoryCacheDeallocSpy *value = [HJMemoryCacheDeallocSpy new];
+            value.onDealloc = ^(BOOL isMainThread) {
+                [weakCache setObject:@"reentered" forKey:@"callback"];
+            };
+            [cache setObject:value forKey:@"value" withCost:1];
+        }
+        switch (mode) {
+            case 0: [cache removeAllObjects]; break;
+            case 1: [cache trimToCost:0]; break;
+            case 2: [cache trimToAge:0]; break;
+            case 3:
+                [cache setObject:@"kept" forKey:@"keep"];
+                [cache _removeAllObjectsExceptForKeys:@[@"keep"]];
+                XCTAssertEqualObjects([cache objectForKey:@"keep"], @"kept");
+                break;
+        }
+        XCTAssertNil([cache objectForKey:@"value"]);
+        XCTAssertEqualObjects([cache objectForKey:@"callback"], @"reentered", @"mode %lu", (unsigned long)mode);
+    }
+}
 
 - (void)testSetGetContainsRemove {
     HJMemoryCache *cache = [HJMemoryCache new];
@@ -394,12 +443,79 @@ static void HJConcurrently(size_t iterations, void (^block)(size_t i)) {
     XCTAssertEqual(cache.totalCost, cache.totalCount);
 }
 
+/// Keeps the entries with their cost and order; everything else goes.
+- (void)testRemoveAllExceptKeepsCostAndOrder {
+    HJMemoryCache *cache = [HJMemoryCache new];
+    for (int i = 0; i < 10; i++) {
+        [cache setObject:@(i) forKey:@(i) withCost:(NSUInteger)i];
+        usleep(1000);
+    }
+    [cache _removeAllObjectsExceptForKeys:@[@7, @2, @5, @"none"]];
+    XCTAssertEqual(cache.totalCount, 3u);
+    XCTAssertEqual(cache.totalCost, 14u);
+    XCTAssertNil([cache objectForKey:@3]);
+    [cache trimToCount:2];
+    XCTAssertFalse([cache containsObjectForKey:@2], @"the least recently used goes first");
+    [cache trimToCount:1];
+    XCTAssertFalse([cache containsObjectForKey:@5]);
+    XCTAssertEqualObjects([cache objectForKey:@7], @7);
+    [cache removeObjectForKey:@7];
+    XCTAssertEqual(cache.totalCount, 0u);
+    XCTAssertEqual(cache.totalCost, 0u);
+    [cache setObject:@1 forKey:@1];
+    [cache _removeAllObjectsExceptForKeys:@[]];
+    XCTAssertEqual(cache.totalCount, 0u);
+}
+
 - (void)testAutoTrimAppliesLimitsSetLater {
     HJMemoryCache *cache = [HJMemoryCache new];
     for (int i = 0; i < 20; i++) [cache setObject:@(i) forKey:@(i)];
     // No limits: the auto trim skips its work, but keeps running so limits set later still apply.
     cache.ageLimit = 0.05;
     XCTAssertTrue([self waitUntil:^BOOL { return cache.totalCount == 0; } timeout:8]);
+}
+
+- (void)testCostOverflowPreservesExcessForReplacementAndTrim {
+    HJMemoryCache *cache = [HJMemoryCache new];
+    [cache setObject:@"a" forKey:@"a" withCost:NSUIntegerMax];
+    [cache setObject:@"b" forKey:@"b" withCost:1];
+    XCTAssertEqual(cache.totalCost, NSUIntegerMax);
+    [cache setObject:@"small" forKey:@"a" withCost:2];
+    XCTAssertEqual(cache.totalCost, (NSUInteger)3);
+    [cache setObject:@"large" forKey:@"a" withCost:NSUIntegerMax];
+    [cache setObject:@"b" forKey:@"b" withCost:1];
+    [cache trimToCost:1];
+    XCTAssertEqual(cache.totalCount, (NSUInteger)1);
+    XCTAssertEqual(cache.totalCost, (NSUInteger)1);
+    XCTAssertEqualObjects([cache objectForKey:@"b"], @"b");
+}
+
+#pragma mark - Auto trim interval
+
+- (void)testAutoTrimIntervalCanBeTurnedOffAndOnAgain {
+    HJCountingTrimMemoryCache *cache = [HJCountingTrimMemoryCache new];
+    NSNumber *nan = @(NAN), *infinity = @(INFINITY), *huge = @(DBL_MAX);
+    for (NSNumber *off in @[@0, @(-1), nan, infinity, huge]) {
+        cache.autoTrimInterval = 0.02;
+        NSInteger before = cache.trims;
+        XCTAssertTrue(([self waitUntil:^BOOL { return cache.trims >= before + 3; } timeout:4]), @"%@", off);
+        cache.autoTrimInterval = off.doubleValue;
+        [NSThread sleepForTimeInterval:0.1]; // one that was running
+        before = cache.trims;
+        [NSThread sleepForTimeInterval:0.3];
+        XCTAssertEqual(cache.trims, before, @"%@", off);
+    }
+}
+
+- (void)testChangingTheAutoTrimIntervalKeepsOneTimer {
+    HJCountingTrimMemoryCache *cache = [HJCountingTrimMemoryCache new];
+    HJConcurrently(200, ^(size_t i) { cache.autoTrimInterval = 0.05 + (i % 7) * 0.001; });
+    cache.autoTrimInterval = 0.1;
+    [NSThread sleepForTimeInterval:0.15];
+    NSInteger before = cache.trims;
+    [NSThread sleepForTimeInterval:1];
+    XCTAssertLessThanOrEqual(cache.trims - before, 11);
+    XCTAssertGreaterThanOrEqual(cache.trims - before, 2);
 }
 
 @end

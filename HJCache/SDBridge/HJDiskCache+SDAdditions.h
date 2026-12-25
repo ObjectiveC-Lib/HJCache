@@ -25,6 +25,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// `cachePathForKey:` is the image data. `cachePathForKey:` is nil for a small value stored in the database.
 /// Use the SDDiskCache methods only on such a cache: HJDiskCache's `objectForKey:` expects archived objects.
 /// `removeExpiredData` applies `maxDiskAge` (from the last access) and `maxDiskSize`; 0 means no limit.
+/// SDImageCache creates it without `multiProcess`: one process per directory. To share images between an app and its
+/// extensions, give SDWebImage an HJCommonCache (HJCommonCache+SDAdditions.h).
 @interface HJDiskCache (SDAdditions) <SDDiskCache>
 
 @end
