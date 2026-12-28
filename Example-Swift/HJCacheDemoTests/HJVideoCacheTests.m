@@ -5,6 +5,31 @@
 
 #import "HJCacheTestCase.h"
 #import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
+
+static atomic_int gPHPlayerItemRequestCount = 0;
+static NSURL *gPHMockAssetURL = nil;
+
+@interface PHImageManager (HJTestSingleRequest)
+- (PHImageRequestID)hj_testRequestPlayerItemForVideo:(PHAsset *)asset
+                                             options:(nullable PHVideoRequestOptions *)options
+                                       resultHandler:(void (^)(AVPlayerItem * _Nullable playerItem, NSDictionary * _Nullable info))resultHandler;
+@end
+
+@implementation PHImageManager (HJTestSingleRequest)
+- (PHImageRequestID)hj_testRequestPlayerItemForVideo:(PHAsset *)asset
+                                             options:(nullable PHVideoRequestOptions *)options
+                                       resultHandler:(void (^)(AVPlayerItem * _Nullable playerItem, NSDictionary * _Nullable info))resultHandler {
+    atomic_fetch_add(&gPHPlayerItemRequestCount, 1);
+    NSURL *url = gPHMockAssetURL;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AVPlayerItem *item = url ? [AVPlayerItem playerItemWithAsset:[AVURLAsset URLAssetWithURL:url options:nil]] : nil;
+        if (resultHandler) resultHandler(item, nil);
+    });
+    return 1;
+}
+@end
 
 /// Stands for a PHAsset: the cache below never asks Photos.
 @interface HJTestVideoAsset : NSObject
@@ -24,9 +49,6 @@
 }
 - (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString *path, BOOL temporary))handler {
     @synchronized (self) { [self.exports addObject:[handler copy]]; }
-}
-- (void)videoFileRepresentation:(PHAsset *)asset handler:(void (^)(NSURL *fileURL))handler {
-    handler(nil); // no original file either
 }
 @end
 
@@ -101,7 +123,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
     [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(finished); }];
-    dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+    dispatch_semaphore_wait(finished, HJTestHangDeadline());
     return writer.status == AVAssetWriterStatusCompleted ? url : nil;
 }
 
@@ -127,7 +149,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     
     [cache setVideoWithPath:source videoData:nil forKey:@"clip1" withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
     [cache setVideoWithPath:small videoData:nil forKey:@"tiny" withType:HJCachesTypeDisk withBlock:^{ [storedSmall fulfill]; }];
-    [self waitForExpectations:@[stored, storedSmall] timeout:5];
+    [self waitForExpectations:@[stored, storedSmall] timeout:kHJTestHangTimeout];
     
     NSString *path = [cache getPathForKey:@"clip1"];
     XCTAssertTrue([path hasSuffix:@"/data/clip1.mp4"]);
@@ -154,7 +176,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     
     [cache setVideoWithPath:source videoData:meta forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     XCTAssertTrue([cache containsVideoForKey:@"clip"]);
     XCTAssertEqualObjects([cache getVideoForKey:@"clip"], content);
@@ -170,7 +192,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     
     [cache setVideoWithPath:source videoData:nil forKey:key withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     XCTAssertEqualObjects([cache getVideoForKey:key], content);
 }
@@ -182,7 +204,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     for (NSString *key in @[@"a", @"b"]) {
         XCTestExpectation *stored = [self expectationWithDescription:key];
         [cache setVideoWithPath:source videoData:nil forKey:key withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
-        [self waitForExpectations:@[stored] timeout:5];
+        [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     }
     
     [cache removeVideoForKey:@"a"];
@@ -204,33 +226,68 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     XCTAssertNotNil([HJVideoCache getImageForVideo:video]);
 }
 
+/// The result of `generate`, which calls the block it is given. Checked after the wait, not in the callback: one that comes
+/// too late would fail the test that runs then.
+- (void)imageFrom:(void (^)(void (^completed)(UIImage *, BOOL)))generate check:(void (^)(UIImage *image, BOOL isSucc))check {
+    XCTestExpectation *finished = [[XCTestExpectation alloc] initWithDescription:@"completed"];
+    __block UIImage *result = nil;
+    __block BOOL succeeded = NO, onMainThread = NO;
+    generate(^(UIImage *image, BOOL isSucc) {
+        result = image;
+        succeeded = isSucc;
+        onMainThread = [NSThread isMainThread];
+        [finished fulfill];
+    });
+    if ([XCTWaiter waitForExpectations:@[finished] timeout:kHJTestHangTimeout] != XCTWaiterResultCompleted) {
+        XCTFail(@"no callback");
+        return;
+    }
+    XCTAssertTrue(onMainThread);
+    check(result, succeeded);
+}
+
 - (void)testGenerateImageFromVideoReportsSuccess {
     NSURL *video = [self makeVideoWithDuration:3];
     if (!video) {
         XCTSkip(@"H.264 encoding is not available in this environment");
     }
-    XCTestExpectation *finished = [self expectationWithDescription:@"generated"];
-    
-    [HJVideoCache generateImageFromVideo:video completed:^(UIImage *image, BOOL isSucc) {
+    [self imageFrom:^(void (^completed)(UIImage *, BOOL)) {
+        [HJVideoCache generateImageFromVideo:video completed:completed];
+    } check:^(UIImage *image, BOOL isSucc) {
         XCTAssertTrue(isSucc);
         XCTAssertNotNil(image);
-        [finished fulfill];
     }];
-    
-    [self waitForExpectations:@[finished] timeout:15];
 }
 
 - (void)testGenerateImageFromMissingVideoReportsFailure {
     NSURL *missing = [NSURL fileURLWithPath:[self pathNamed:@"does-not-exist.mp4"]];
-    XCTestExpectation *finished = [self expectationWithDescription:@"completed"];
-    
-    [HJVideoCache generateImageFromVideo:missing completed:^(UIImage *image, BOOL isSucc) {
+    [self imageFrom:^(void (^completed)(UIImage *, BOOL)) {
+        [HJVideoCache generateImageFromVideo:missing completed:completed];
+    } check:^(UIImage *image, BOOL isSucc) {
         XCTAssertFalse(isSucc);
         XCTAssertNil(image);
-        [finished fulfill];
     }];
-    
-    [self waitForExpectations:@[finished] timeout:15];
+}
+
+/// Somebody waits for the image: not at background (or utility) priority, which may not run at all while the cores are busy.
+- (void)testGeneratingAnImageDoesNotRunAtALowPriority {
+    NSURL *missing = [NSURL fileURLWithPath:[self pathNamed:@"does-not-exist.mp4"]];
+    __block atomic_uint qos = 0;
+    Method method = class_getInstanceMethod(AVURLAsset.class, @selector(initWithURL:options:));
+    typedef id (*Init)(id, SEL, NSURL *, NSDictionary *);
+    Init original = (Init)method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^id(id __unsafe_unretained asset, NSURL *url, NSDictionary *options) {
+        if ([url isEqual:missing]) atomic_store(&qos, qos_class_self());
+        return original(asset, @selector(initWithURL:options:), url, options);
+    });
+    method_setImplementation(method, replacement);
+    [self imageFrom:^(void (^completed)(UIImage *, BOOL)) {
+        [HJVideoCache generateImageFromVideo:missing maximumSize:CGSizeMake(200, 200) completed:completed];
+    } check:^(UIImage *image, BOOL isSucc) {
+        XCTAssertFalse(isSucc);
+    }];
+    method_setImplementation(method, (IMP)original);
+    XCTAssertGreaterThanOrEqual(atomic_load(&qos), (unsigned)QOS_CLASS_USER_INITIATED);
 }
 
 #pragma mark - Files are registered, not rewritten
@@ -243,7 +300,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     
     [cache setVideoWithPath:source videoData:nil forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     // the source is kept, the cache has its own file at the documented path
     XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:source]);
@@ -256,7 +313,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     [other writeToFile:source atomically:YES];
     XCTestExpectation *again = [self expectationWithDescription:@"again"];
     [cache setVideoWithPath:source videoData:nil forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [again fulfill]; }];
-    [self waitForExpectations:@[again] timeout:5];
+    [self waitForExpectations:@[again] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache getVideoForKey:@"clip"], other);
     XCTAssertEqual([self filesAtPath:[[self pathNamed:@"v"] stringByAppendingPathComponent:@"data"]].count, (NSUInteger)1);
 }
@@ -268,7 +325,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     NSData *meta = [@"meta" dataUsingEncoding:NSUTF8StringEncoding];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setVideoWithPath:source videoData:meta forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     NSString *file = [cache getPathForKey:@"clip"];
     
     [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0} ofItemAtPath:file error:nil];
@@ -288,7 +345,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     
     [cache setVideoWithPath:source videoData:nil forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [written fulfill]; }];
     [cache removeVideoForKey:@"clip"];
-    [self waitForExpectations:@[written] timeout:5];
+    [self waitForExpectations:@[written] timeout:kHJTestHangTimeout];
     
     XCTAssertFalse([cache containsVideoForKey:@"clip"], @"the removal came last");
 }
@@ -299,7 +356,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
         [cache setVideo:(PHAsset *)[HJTestVideoAsset new] videoData:nil forKey:@"clip" withType:HJCachesTypeDisk completion:^(BOOL stored) {
             @synchronized (results) { results[@(i)] = @(stored); }
         }];
-        XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (cache) { return cache.exports.count == i + 1; } } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (cache) { return cache.exports.count == i + 1; } } timeout:kHJTestHangTimeout]);
     }
 }
 
@@ -318,7 +375,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     NSString *file = [self exportedFileNamed:@"first.mp4" data:first];
     cache.exports[1](nil, NO);
     cache.exports[0](file, YES);
-    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:kHJTestHangTimeout]);
     XCTAssertEqualObjects(results, (@{@0: @YES, @1: @NO}));
     XCTAssertEqualObjects([cache getVideoForKey:@"clip"], first);
 }
@@ -332,7 +389,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     NSString *file = [self exportedFileNamed:@"first.mp4" data:first];
     cache.exports[0](file, YES);
     cache.exports[1](nil, NO);
-    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:kHJTestHangTimeout]);
     XCTAssertEqualObjects([cache getVideoForKey:@"clip"], first);
 }
 
@@ -346,7 +403,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     NSString *secondFile = [self exportedFileNamed:@"second.mp4" data:second];
     cache.exports[1](secondFile, YES);
     cache.exports[0](firstFile, YES);
-    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == 2; } } timeout:kHJTestHangTimeout]);
     XCTAssertEqualObjects(results, (@{@0: @YES, @1: @YES}));
     XCTAssertEqualObjects([cache getVideoForKey:@"clip"], second);
     XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:firstFile]);
@@ -360,7 +417,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     
     [cache setVideoWithPath:source videoData:nil forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [written fulfill]; }];
     [cache removeAllVideos];
-    [self waitForExpectations:@[written] timeout:5];
+    [self waitForExpectations:@[written] timeout:kHJTestHangTimeout];
     
     XCTAssertFalse([cache containsVideoForKey:@"clip"]);
 }
@@ -376,7 +433,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
         XCTestExpectation *second = [self expectationWithDescription:@"b"];
         [cache setVideoWithPath:a videoData:nil forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [first fulfill]; }];
         [cache setVideoWithPath:b videoData:nil forKey:@"clip" withType:HJCachesTypeDisk withBlock:^{ [second fulfill]; }];
-        [self waitForExpectations:@[first, second] timeout:5];
+        [self waitForExpectations:@[first, second] timeout:kHJTestHangTimeout];
         XCTAssertEqualObjects([cache getVideoForKey:@"clip"], contentB, @"round %d", round);
     }
 }
@@ -399,27 +456,23 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
 - (void)testGeneratedThumbnailFitsTheMaximumSize {
     NSURL *video = [self makeVideoWithDuration:3 width:640 height:360];
     if (!video) XCTSkip(@"H.264 encoding is not available in this environment");
-    XCTestExpectation *finished = [self expectationWithDescription:@"generated"];
-    [HJVideoCache generateImageFromVideo:video maximumSize:CGSizeMake(200, 200) completed:^(UIImage *image, BOOL isSucc) {
-        XCTAssertTrue([NSThread isMainThread]);
+    [self imageFrom:^(void (^completed)(UIImage *, BOOL)) {
+        [HJVideoCache generateImageFromVideo:video maximumSize:CGSizeMake(200, 200) completed:completed];
+    } check:^(UIImage *image, BOOL isSucc) {
         XCTAssertTrue(isSucc);
         XCTAssertEqual(CGImageGetWidth(image.CGImage), (size_t)200);
         XCTAssertEqualWithAccuracy((double)CGImageGetHeight(image.CGImage), 112.5, 0.5);
-        [finished fulfill];
     }];
-    [self waitForExpectations:@[finished] timeout:15];
 }
 
 - (void)testGeneratedThumbnailOfAMissingVideoReportsFailure {
     NSURL *missing = [NSURL fileURLWithPath:[self pathNamed:@"does-not-exist.mp4"]];
-    XCTestExpectation *finished = [self expectationWithDescription:@"completed"];
-    [HJVideoCache generateImageFromVideo:missing maximumSize:CGSizeMake(200, 200) completed:^(UIImage *image, BOOL isSucc) {
-        XCTAssertTrue([NSThread isMainThread]);
+    [self imageFrom:^(void (^completed)(UIImage *, BOOL)) {
+        [HJVideoCache generateImageFromVideo:missing maximumSize:CGSizeMake(200, 200) completed:completed];
+    } check:^(UIImage *image, BOOL isSucc) {
         XCTAssertFalse(isSucc);
         XCTAssertNil(image);
-        [finished fulfill];
     }];
-    [self waitForExpectations:@[finished] timeout:15];
 }
 
 #pragma mark - How assets are stored
@@ -437,7 +490,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
         if (temporary) [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
         [done fulfill];
     });
-    [self waitForExpectations:@[done] timeout:60];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
 }
 
 - (void)testOriginalStorageGivesTheAssetsOwnFile {
@@ -492,7 +545,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     __block BOOL result = NO;
     __block int calls = 0;
     write(^(BOOL stored) { result = stored; calls++; [done fulfill]; });
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqual(calls, 1);
     return result;
 }
@@ -518,7 +571,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     }], @"no asset");
     XCTestExpectation *legacy = [self expectationWithDescription:@"withBlock is called for a failure too"];
     [cache setVideoWithPath:nil videoData:nil forKey:@"x" withType:HJCachesTypeDisk withBlock:^{ [legacy fulfill]; }];
-    [self waitForExpectations:@[legacy] timeout:5];
+    [self waitForExpectations:@[legacy] timeout:kHJTestHangTimeout];
 
     [self setTempDirectoriesUnder:path writable:NO];
     NSString *other = [self pathNamed:@"other.mp4"];
@@ -545,7 +598,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
         [cache setVideoWithPath:path videoData:extra forKey:key withType:HJCachesTypeDisk completion:^(BOOL ok) { [done fulfill]; }];
         [path setString:second];
         [extra resetBytesInRange:NSMakeRange(0, extra.length)];
-        [self waitForExpectations:@[done] timeout:5];
+        [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
         XCTAssertEqualObjects([cache getVideoForKey:key], video);
         XCTAssertEqualObjects([cache getVideoDataForKey:key], expected);
     }
@@ -563,7 +616,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
                 [stored fulfill];
             }];
         }
-        [self waitForExpectations:@[stored] timeout:5];
+        [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
         XCTAssertTrue([[self cacheNamed:name] containsVideoForKey:@"k"]);
     }
 }
@@ -581,10 +634,10 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
             [stored fulfill];
         }];
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (requests) { return requests.count == 1; } } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (requests) { return requests.count == 1; } } timeout:kHJTestHangTimeout]);
     void (^deliver)(NSString *, BOOL) = requests.firstObject;
     deliver(export, YES);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertTrue([[self cacheNamed:@"v"] containsVideoForKey:@"k"]);
 }
 
@@ -598,7 +651,7 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
         XCTAssertTrue(stored);
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([NSData dataWithContentsOfFile:[cache getPathForKey:@"a\0b"]], data);
 }
 
@@ -617,6 +670,61 @@ extern void _HJVideoFileForAsset(AVAsset *asset, HJVideoAssetStorage storage,
     HJVideoCache *cache = [[HJVideoCache alloc] initWithPath:[self pathNamed:@"none"]];
     XCTAssertNil([cache getVideoForKey:@"clip"]);
     XCTAssertNil([HJVideoCache getImageForVideo:[NSURL fileURLWithPath:[self pathNamed:@"none.mp4"]]]);
+}
+
+- (void)testGetVideoDataForNilKeyInvokesCallbackOnMainQueue {
+    HJVideoCache *cache = [self cacheNamed:@"nil_video_data"];
+    XCTestExpectation *called = [self expectationWithDescription:@"callback called for nil key"];
+    __block int calls = 0;
+    __block NSData *received = [NSData dataWithBytes:"x" length:1];
+    __block BOOL onMain = NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnonnull"
+    [cache getVideoDataForKey:nil withBlock:^(NSData *videoData) {
+        calls++;
+        received = videoData;
+        onMain = [NSThread isMainThread];
+        [called fulfill];
+    }];
+#pragma clang diagnostic pop
+    [self waitForExpectations:@[called] timeout:kHJTestHangTimeout];
+    XCTAssertEqual(calls, 1);
+    XCTAssertNil(received);
+    XCTAssertTrue(onMain);
+}
+
+- (void)testStoreAssetFallsBackToOriginalURLWithoutSecondPHImageManagerRequest {
+    HJVideoCache *cache = [self cacheNamed:@"single_ph_req"];
+    NSData *payload = [self dataOfLength:32 * 1024 seed:42];
+    NSString *nonVideoPath = [self pathNamed:@"not-exportable.mp4"];
+    XCTAssertTrue([payload writeToFile:nonVideoPath atomically:YES]);
+
+    Method orig = class_getInstanceMethod([PHImageManager class], @selector(requestPlayerItemForVideo:options:resultHandler:));
+    Method mock = class_getInstanceMethod([PHImageManager class], @selector(hj_testRequestPlayerItemForVideo:options:resultHandler:));
+    XCTAssertTrue(orig != NULL && mock != NULL);
+
+    method_exchangeImplementations(orig, mock);
+    @try {
+        // Case 1: export fails on non-video file, falls back to local AVURLAsset.URL from the same request.
+        atomic_store(&gPHPlayerItemRequestCount, 0);
+        gPHMockAssetURL = [NSURL fileURLWithPath:nonVideoPath];
+        XCTAssertTrue([self storeResultOf:^(void (^c)(BOOL)) {
+            [cache setVideo:(PHAsset *)[HJTestVideoAsset new] videoData:nil forKey:@"clip" withType:HJCachesTypeDisk completion:c];
+        }]);
+        XCTAssertEqual(atomic_load(&gPHPlayerItemRequestCount), 1, @"C-L6: must request PHImageManager only once");
+        XCTAssertEqualObjects([cache getVideoForKey:@"clip"], payload);
+
+        // Case 2: nil playerItem -> fails cleanly with only one PHImageManager request.
+        atomic_store(&gPHPlayerItemRequestCount, 0);
+        gPHMockAssetURL = nil;
+        XCTAssertFalse([self storeResultOf:^(void (^c)(BOOL)) {
+            [cache setVideo:(PHAsset *)[HJTestVideoAsset new] videoData:nil forKey:@"missing" withType:HJCachesTypeDisk completion:c];
+        }]);
+        XCTAssertEqual(atomic_load(&gPHPlayerItemRequestCount), 1, @"C-L6: failed asset must not retry PHImageManager");
+    } @finally {
+        gPHMockAssetURL = nil;
+        method_exchangeImplementations(orig, mock);
+    }
 }
 
 @end

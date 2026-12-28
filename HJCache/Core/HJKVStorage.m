@@ -85,11 +85,19 @@ static inline BOOL HJIsKey(NSString *key) {
     return key.length > 0 && [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 0;
 }
 
+/// Binds the complete UTF-8 text, including any embedded NUL characters, rejecting strings that cannot convert to UTF-8.
+static int HJBindUTF8Text(const HJSQLiteAPI *api, sqlite3_stmt *stmt, int index, NSString *text) {
+    NSUInteger length = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (length == 0 && text.length > 0) return HJ_SQLITE_ERROR;
+    if (length > INT_MAX) return HJ_SQLITE_TOOBIG;
+    const char *utf8 = text.UTF8String;
+    if (!utf8) return HJ_SQLITE_ERROR;
+    return api->bind_text(stmt, index, utf8, (int)length, HJ_SQLITE_TRANSIENT);
+}
+
 /// Binds the complete UTF-8 key, including any embedded NUL characters.
 static int HJBindCacheKey(const HJSQLiteAPI *api, sqlite3_stmt *stmt, int index, NSString *key) {
-    NSUInteger length = [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    if (length > INT_MAX) return HJ_SQLITE_TOOBIG;
-    return api->bind_text(stmt, index, key.UTF8String, (int)length, HJ_SQLITE_TRANSIENT);
+    return HJBindUTF8Text(api, stmt, index, key);
 }
 
 /// The system SQLite, or NULL if it cannot be loaded.
@@ -143,7 +151,14 @@ static const int kPathLengthMax = PATH_MAX - 64;
 static const int64_t kMappedReadThreshold = 1024 * 1024;
 /// Leftover temp files (from a crash) older than this are removed at launch.
 static const NSTimeInterval kStaleTempFileAge = 10 * 60;
+/// How long a thread with the lock between processes waits for the one of this process, and reads for that thread (see
+/// "Reads and the owner of the lock between processes"). Other processes cannot write meanwhile.
+static const uint64_t kOwnerPatience = 1000 * NSEC_PER_MSEC;
+/// The same where the process may be suspended without notice.
+static const uint64_t kUnprotectedOwnerPatience = 10 * NSEC_PER_MSEC;
 static const NSTimeInterval kMinReopenInterval = 2.0;
+/// How often in a row that pause is left out, because the directory was removed while the storage was opened again.
+static const int kMaxQuickReopens = 16;
 /// Inline values are copied in one go under the lock: anything larger must be a file.
 static const int64_t kMaxInlineLength = 256 * 1024 * 1024;
 /// Access times of reads are kept in memory and written in one transaction once this many are pending
@@ -381,9 +396,25 @@ static NSString *HJReadSmallTextFile(NSString *path, int *error) {
  A write installs its new file at an unused path before updating the index. Each row also keeps the inode of
  its file. This lets reads detect files replaced externally or left behind by older versions.
  0 / NULL (rows of older versions, ids dropped after a restore): not checked.
+
+ A file of another length than the row says lost data (a power loss, somebody changed it): it is not the value either.
+ Every version that writes ids stores the length of the file. A row without an id does not prove that: 1.0.x (which can
+ use the same database after a downgrade) stored the size as an int, and wrote a new value over the old file before
+ its row. Such a file is only refused when it is empty, which no version stores.
  */
 static inline BOOL HJFileIDMatches(uint64_t rowFileID, uint64_t fileID) {
     return rowFileID == 0 || rowFileID == fileID;
+}
+
+/// Whether the file with this id and length is the value of a row.
+static inline BOOL HJFileMatchesRow(uint64_t rowFileID, int64_t rowSize, uint64_t fileID, int64_t fileSize) {
+    return HJFileIDMatches(rowFileID, fileID) && fileSize > 0 && (rowFileID == 0 || fileSize == rowSize);
+}
+
+/// The same for the file at `path` now.
+static BOOL HJIsFileOfRow(NSString *path, uint64_t rowFileID, int64_t rowSize) {
+    struct stat st;
+    return HJStatDataFile(path, &st) && HJFileMatchesRow(rowFileID, rowSize, (uint64_t)st.st_ino, (int64_t)st.st_size);
 }
 
 /// SQLite primary result codes that mean the database file itself is damaged (or not a database): the only
@@ -532,6 +563,7 @@ static NSUInteger HJKeyBucket(NSString *key) {
     int _fd;
     NSUInteger _users; // guarded by _HJProcessLocksMutex
     pthread_mutex_t _mutex; // fcntl locks do not exclude threads (or two storages) of one process
+    BOOL _mutexInitialized;
 }
 
 static NSMutableDictionary<NSString *, _HJKVProcessLock *> *_HJProcessLocks;
@@ -551,7 +583,7 @@ static pthread_mutex_t _HJProcessLocksMutex = PTHREAD_MUTEX_INITIALIZER;
         pthread_mutexattr_t attr;
         pthread_mutexattr_init(&attr);
         pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-        pthread_mutex_init(&lock->_mutex, &attr);
+        lock->_mutexInitialized = (pthread_mutex_init(&lock->_mutex, &attr) == 0);
         pthread_mutexattr_destroy(&attr);
         _HJProcessLocks[directory] = lock;
     }
@@ -574,7 +606,7 @@ static pthread_mutex_t _HJProcessLocksMutex = PTHREAD_MUTEX_INITIALIZER;
 }
 
 - (void)dealloc {
-    pthread_mutex_destroy(&_mutex);
+    if (_mutexInitialized) pthread_mutex_destroy(&_mutex);
 }
 
 /// Waits for the lock. NO when the file cannot be used (no permission, disk full): then it is not held.
@@ -800,21 +832,26 @@ static pthread_mutex_t _HJProcessLocksMutex = PTHREAD_MUTEX_INITIALIZER;
     NSString *_dbPath;
     sqlite3 *_db;
     pthread_mutex_t _mutex;
+    BOOL _mutexInitialized;
     BOOL _invalidated;
+    BOOL _mayOpen; // NO from closeInvalidating: until the storage has its database open again
     atomic_bool _isOpen;
 }
 
 - (instancetype)initWithAPI:(const HJSQLiteAPI *)api dbPath:(NSString *)dbPath {
     self = [super init];
-    _api = api;
-    _dbPath = dbPath.copy;
-    pthread_mutex_init(&_mutex, NULL);
+    if (self) {
+        _api = api;
+        _dbPath = dbPath.copy;
+        _mayOpen = YES;
+        _mutexInitialized = (pthread_mutex_init(&_mutex, NULL) == 0);
+    }
     return self;
 }
 
 - (void)dealloc {
     if (_db) _api->close_v2(_db);
-    pthread_mutex_destroy(&_mutex);
+    if (_mutexInitialized) pthread_mutex_destroy(&_mutex);
 }
 
 /// PASSIVE: never blocks the storage's connection, copies what it can. NO on an error; another connection that is
@@ -831,15 +868,15 @@ static pthread_mutex_t _HJProcessLocksMutex = PTHREAD_MUTEX_INITIALIZER;
     return primary == HJ_SQLITE_OK || primary == 5 /* SQLITE_BUSY */ || primary == 6 /* SQLITE_LOCKED */;
 }
 
-/// Call with `_mutex` held.
+/// Call with `_mutex` held. A connection that cannot read the database is not kept: the next checkpoint tries again.
 - (void)_open {
-    if (!_db && _api->open_v2(_dbPath.fileSystemRepresentation, &_db, HJ_SQLITE_OPEN_READWRITE | HJ_SQLITE_OPEN_NOMUTEX, NULL) != HJ_SQLITE_OK) {
-        if (_db) _api->close_v2(_db);
-        _db = NULL;
-    } else if (_db) {
-        // a new connection finds out about the WAL only once it reads the database
-        _api->exec(_db, "select count(*) from sqlite_master;", NULL, NULL, NULL);
-    }
+    if (_db || !_mayOpen) return;
+    int result = _api->open_v2(_dbPath.fileSystemRepresentation, &_db, HJ_SQLITE_OPEN_READWRITE | HJ_SQLITE_OPEN_NOMUTEX, NULL);
+    // a new connection finds out about the WAL only once it reads the database
+    if (result == HJ_SQLITE_OK) result = _api->exec(_db, "select count(*) from sqlite_master;", NULL, NULL, NULL);
+    if (result == HJ_SQLITE_OK) return;
+    if (_db) _api->close_v2(_db);
+    _db = NULL;
 }
 
 /// Call with the lock between processes held. Does not wait for a checkpoint once the connection is open.
@@ -860,13 +897,23 @@ static pthread_mutex_t _HJProcessLocksMutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_unlock(&_mutex);
 }
 
-/// Closes the connection (the database is about to be deleted). `invalidate`: never open it again.
+/// Closes the connection (the database is about to be deleted or replaced). A checkpoint that is already queued must
+/// not open it meanwhile: it would keep the deleted file, and fail from then on. So none does before allowOpening.
+/// `invalidate`: never open it again.
 - (void)closeInvalidating:(BOOL)invalidate {
     pthread_mutex_lock(&_mutex);
     if (_db) _api->close_v2(_db);
     _db = NULL;
+    _mayOpen = NO;
     atomic_store(&_isOpen, false);
     if (invalidate) _invalidated = YES;
+    pthread_mutex_unlock(&_mutex);
+}
+
+/// The storage has opened the database at the path.
+- (void)allowOpening {
+    pthread_mutex_lock(&_mutex);
+    _mayOpen = YES;
     pthread_mutex_unlock(&_mutex);
 }
 
@@ -877,6 +924,9 @@ static const int kCheckpointWriteCount = 128;
 static const int64_t kCheckpointWriteBytes = 4 * 1024 * 1024;
 /// After this long without a write, the WAL is checkpointed and truncated to zero bytes.
 static const NSTimeInterval kIdleCheckpointDelay = 2;
+/// A WAL larger than this is emptied while writes keep coming (see _limitWALSize); one of twice the size by the write
+/// itself (see _emptyLargeWALLocked).
+static const off_t kMaxWALSize = 32 * 1024 * 1024;
 /// How often that is tried again when somebody reads the WAL at that moment.
 static const int kIdleCheckpointRetries = 5;
 static NSString *const kBusyTimeoutSQL = @"pragma busy_timeout = 1000;";
@@ -890,7 +940,8 @@ static const NSUInteger kRemoveBatchSize = 256;
 /// Data files up to this size are unlinked in place, under the lock: for them it costs no more than the rename into
 /// trash/ would, and saves the second pass that empties it. Larger ones take longer to free (1MB: ~3x a rename) and go to trash/.
 static const off_t kUnlinkInPlaceSize = 256 * 1024;
-// The WAL is cut back to 4MB ("pragma journal_size_limit" in _dbInitialize) when SQLite restarts it, while writes keep coming.
+// The WAL is cut back to 4MB ("pragma journal_size_limit" in _dbInitialize) when SQLite restarts it, i.e. when a write
+// finds all of it merged; see _limitWALSize and _emptyLargeWALLocked for writes that come too fast for that.
 #define HJ_SQLITE_CHECKPOINT_TRUNCATE 3
 
 /*
@@ -921,6 +972,7 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
 
     sqlite3 *_db;
     char *_dbPathForStat; // _dbPath, converted once: every change uses it
+    char *_walPathForStat;
     /// Identity of the open database file, 0: unknown (see "Directory replaced").
     dev_t _dbDevice;
     ino_t _dbInode;
@@ -948,12 +1000,18 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     int _lastSQLiteError;
     /// The storage could not be opened yet (see "Opening"): every access retries, at most every kMinReopenInterval.
     BOOL _needsStartup;
+    /// Failed attempts since the storage was last open after which the next access may try at once (see _openAgainLocked).
+    int _quickReopens;
+    /// The database file was there during the attempt that runs, and was not deleted by it.
+    BOOL _sawDatabase;
     /// Format of the values claimed by the cache on top, 0: none. Refused: the database turned out to hold the other
     /// one, and stays closed (see "Value format").
     int _valueFormat;
     BOOL _valueFormatRefused;
     /// HJKVStorageDurability; read without the lock by the file writes.
     atomic_int _durability;
+    /// Cross-thread error logging flag.
+    atomic_bool _errorLogsEnabled;
     // Running totals of the index, so count and size are O(1). Kept in step by every write and delete once
     // loaded; loaded from the table (one scan) the first time they are needed after opening or after a failure,
     // not when opening: a cache is often opened at launch and asked for its totals only by a later trim.
@@ -977,6 +1035,9 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     int64_t _bytesSinceCheckpoint;
     /// Counts writes, so an idle checkpoint can tell whether one came since it was scheduled.
     uint64_t _writeSerial;
+    off_t _maxWALSize; // kMaxWALSize; tests set another
+    off_t _notEmptiedWALSize; // the size at which a write could not empty the WAL, or 0
+    BOOL _emptyWALAtNextWrite; // a write on the main thread left it to the next one on another thread
     BOOL _idleCheckpointScheduled;
     int _idleCheckpointRetries; // since the last write
     BOOL _deallocating;
@@ -986,6 +1047,7 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     _HJKVTrashState *_trashState;
     BOOL _needsTrashEmpty;
     pthread_mutex_t _lock;
+    BOOL _lockInitialized;
 
     // See "Several processes".
     _HJKVProcessLock *_processLock; // nil: one process
@@ -994,6 +1056,7 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     uint64_t _seenResets;
     _HJKVKeyChanges *_keyChanges;
     BOOL _allKeysChanged; // since the lock was taken
+    BOOL _tellsOnceOpen;  // _allKeysChanged was counted while no database was open: see _unlockProcesses
     BOOL _changedByOther; // by a process that was killed before it counted what it changed
     BOOL _postsChanges;   // changes were counted since `_lock` was taken
     BOOL _announced;      // a notification was sent since then, before they were made
@@ -1008,25 +1071,47 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     _Atomic(uint64_t) _noActivityBefore;
     dispatch_semaphore_t _activityWake;
     atomic_int _mainThreadWaits;
+    atomic_bool _pausing;     // a pause after an expired activity holds `_lock`, or waits for it
     atomic_int _processWaits; // threads that wait for the lock between processes, without `_lock`
     atomic_int _ownerWaits;   // threads that have the lock between processes and wait for `_lock`
+    atomic_uint _ownerTurns;  // how many of these waits have ended
+    uint64_t _ownerPatience; // kOwnerPatience; tests set another one
     uint64_t _expiredPause; // kExpiredPause; tests set a shorter one
+    uint64_t _pauseCheckInterval; // kActivityCheckInterval; tests set a longer one
     uint64_t _activityIdleTime;     // kActivityIdleTime; tests set a longer one
     uint64_t _activityStartTimeout; // kActivityStartTimeout; tests set a longer one
 }
 
 #pragma mark - Lock
 
+static inline uint64_t HJMonotonicTime(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC); // goes on while the process is suspended
+}
+
 - (void)_lock {
     [self _lockInProcess];
     [self _lockProcesses];
 }
 
-/// Before a read: lets a thread go first that waits for `_lock` with the lock between processes held
-/// (_lockInProcessSoon). It can only try `_lock`, which never succeeds while reads follow each other without a gap, and a
-/// write then waited for seconds. At most as long as that thread tries (about 10 ms).
+/*
+ Reads and the owner of the lock between processes
+ -------------------------------------------------
+ The owner, a thread that has the lock between processes, can only try `_lock` (see _lockProcesses). That never succeeds
+ while reads follow each other without a gap. So while an owner waits (`_ownerWaits`):
+ - a read that begins now waits until that owner has had its turn (`_ownerTurns`): it has `_lock`, or has given up. The
+   reads that were here before are then done one after the other, and the lock is free, however long each of them takes.
+ - A read lets one owner go first, not the next one too: then it queues for `_lock`, which is fair. So writes without a
+   pause do not keep reads from going on, and an owner lets each thread go first about once.
+ Neither waits longer than kOwnerPatience. An owner that has not got `_lock` by then gives the other lock back, for the
+ other processes, and starts again (_lockProcesses): a change waits, it is not lost.
+ */
+
+/// Before a read. Waits only while an owner does.
 - (void)_letOwnerGoFirst {
-    for (int i = 0; i < 200 && atomic_load(&_ownerWaits) > 0; i++) usleep(50);
+    if (atomic_load(&_ownerWaits) == 0) return;
+    unsigned turns = atomic_load(&_ownerTurns);
+    uint64_t end = HJMonotonicTime() + _ownerPatience;
+    while (atomic_load(&_ownerWaits) > 0 && atomic_load(&_ownerTurns) == turns && HJMonotonicTime() < end) usleep(50);
 }
 
 /// `_lock`, for a read: other processes may go on changing the storage. What is written after all needs _lockProcesses.
@@ -1042,7 +1127,12 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
         return;
     }
     BOOL main = [NSThread isMainThread]; // see "Suspension": it ends a pause, whether that has begun or is about to
-    if (main) atomic_fetch_add(&_mainThreadWaits, 1);
+    if (main) {
+        atomic_fetch_add(&_mainThreadWaits, 1);
+        // Only a pause waits for it: without one the signals would add up. None is missed: a pause sets `_pausing`
+        // before it looks at `_mainThreadWaits`, here it is the other way round (both sequentially consistent).
+        if (atomic_load(&_pausing)) dispatch_semaphore_signal(_activityWake);
+    }
     [self _keepProcessRunning:YES];
     pthread_mutex_lock(&_lock);
     if (main) atomic_fetch_sub(&_mainThreadWaits, 1);
@@ -1063,8 +1153,8 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
 
 /// Call with `_lock` held, before anything was read or changed: while another process (or storage) has the lock, `_lock`
 /// is given up, so that reads go on. Nobody waits for the lock between processes while holding `_lock`; so who has
-/// that one may wait a moment for `_lock`. Not longer: a pause (see "Suspension") holds it for seconds, and must not
-/// find the lock of the file held.
+/// that one may wait for `_lock`. Not while a pause (see "Suspension") holds it, for seconds: that must not find the lock
+/// of the file held.
 /// Once it returns this storage has open what the other processes left.
 - (void)_lockProcesses {
     if (!_processLock || _processLocked) return;
@@ -1092,16 +1182,26 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     return _processLocked;
 }
 
-/// `_lock`, with the lock between processes held: NO if it cannot be had within some milliseconds.
+/// How long an owner may go on waiting for `_lock` since `start`. Not at all once a pause begins; and only for a moment
+/// when the process may be suspended at any time (in the background, without an activity): it would keep the lock then.
+- (BOOL)_mayOwnerWaitSince:(uint64_t)start {
+    if (atomic_load(&_pausing)) return NO;
+    BOOL unprotected = atomic_load(&_maySuspend) && !atomic_load(&_activityRunning);
+    return HJMonotonicTime() - start < (unprotected ? MIN(kUnprotectedOwnerPatience, _ownerPatience) : _ownerPatience);
+}
+
+/// `_lock`, with the lock between processes held (see "Reads and the owner of the lock between processes"). NO: not now.
 - (BOOL)_lockInProcessSoon {
     if (atomic_load(&_maySuspend)) [self _keepProcessRunning:YES];
     BOOL locked = pthread_mutex_trylock(&_lock) == 0;
     if (locked) return YES;
     atomic_fetch_add(&_ownerWaits, 1); // reads that begin now wait: see _lockForReading
-    for (int i = 0; i < 100 && !locked; i++) {
+    uint64_t start = HJMonotonicTime();
+    while (!locked && [self _mayOwnerWaitSince:start]) {
         usleep(100);
         locked = pthread_mutex_trylock(&_lock) == 0;
     }
+    atomic_fetch_add(&_ownerTurns, 1);
     atomic_fetch_sub(&_ownerWaits, 1);
     return locked;
 }
@@ -1111,6 +1211,9 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
     _processLockFailed = !_processLocked;
     if (!_processLocked) return;
     HJSharedState *found = atomic_load(&_processLock->state);
+    // Until _unlockProcesses. Before anything can be changed, also without a database open here: it may be opened and
+    // written with this lock, and should the process be killed then, the others must count again.
+    BOOL totalsValid = atomic_exchange(&found->totalsValid, 0) != 0;
     BOOL interrupted = atomic_exchange(&found->changing, _keyChanges->_pid) != 0;
     if (interrupted) _changedByOther = YES;
     if (atomic_load(&_keyChanges->observing)) atomic_store(&found->observed, 1);
@@ -1123,13 +1226,11 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
         uint64_t resets = atomic_load(&atomic_load(&_processLock->state)->resets);
         if (resets != _seenResets) _resetCount++; // as if removed here
         [self _reopenLocked];
-        if (!_db) return;
+        return; // opening may have removed entries (a damaged database): its own totals, or none, are right
     }
-    HJSharedState *state = atomic_load(&_processLock->state);
-    _totalsValid = atomic_load(&state->totalsValid) != 0;
-    _itemCount = atomic_load(&state->count);
-    _itemSize = atomic_load(&state->size);
-    atomic_store(&state->totalsValid, 0); // until _unlockProcesses
+    _totalsValid = totalsValid;
+    _itemCount = atomic_load(&found->count);
+    _itemSize = atomic_load(&found->size);
 }
 
 - (void)_unlockProcesses {
@@ -1140,10 +1241,12 @@ static const off_t kUnlinkInPlaceSize = 256 * 1024;
         atomic_store(&state->size, _itemSize);
         atomic_store(&state->totalsValid, _totalsValid ? 1 : 0);
     }
-    if (_allKeysChanged) {
-        // after the inode: who sees the new count finds the new database
+    if (_allKeysChanged || (_tellsOnceOpen && _db)) {
+        // after the inode: who sees the new count finds the new database. Without one open here there is no new inode,
+        // and the others read the old database again: they are told once more when it is.
         for (NSUInteger i = 0; i < HJ_KEY_BUCKETS; i++) [_keyChanges noteBucket:i];
         _allKeysChanged = NO;
+        _tellsOnceOpen = !_db;
         _postsChanges = YES;
     }
     if (_changedByOther) {
@@ -1254,15 +1357,12 @@ static const uint64_t kActivityStartTimeout = 100 * NSEC_PER_MSEC;
 static const uint64_t kExpiredPause = 7 * NSEC_PER_SEC;
 static const uint64_t kNoActivityTime = 30 * NSEC_PER_SEC;
 
-static inline uint64_t HJMonotonicTime(void) {
-    return clock_gettime_nsec_np(CLOCK_MONOTONIC); // goes on while the process is suspended
-}
-
 /// Called once, while the storage is created.
 - (void)_watchSuspension {
     if (![_root containsString:@"/Containers/Shared/AppGroup/"]) return;
     _activityWake = dispatch_semaphore_create(0);
     _expiredPause = kExpiredPause;
+    _pauseCheckInterval = kActivityCheckInterval;
     _activityIdleTime = kActivityIdleTime;
     _activityStartTimeout = kActivityStartTimeout;
     UIApplication *app = _HJSharedApplication();
@@ -1350,13 +1450,15 @@ static inline uint64_t HJMonotonicTime(void) {
     atomic_store(&_noActivityBefore, atomic_load(&_maySuspend) ? HJMonotonicTime() + kNoActivityTime : 0);
     dispatch_semaphore_t paused = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ // a mutex is unlocked by its own thread
+        atomic_store(&self->_pausing, true); // first: a thread that has the lock between processes gives it back at once
         pthread_mutex_lock(&self->_lock);
         [self->_checkpointer pause];
         dispatch_semaphore_signal(paused);
         uint64_t end = HJMonotonicTime() + self->_expiredPause;
         while (atomic_load(&self->_mainThreadWaits) == 0 && atomic_load(&self->_maySuspend) && HJMonotonicTime() < end) {
-            dispatch_semaphore_wait(self->_activityWake, dispatch_time(DISPATCH_TIME_NOW, (int64_t)kActivityCheckInterval));
+            dispatch_semaphore_wait(self->_activityWake, dispatch_time(DISPATCH_TIME_NOW, (int64_t)self->_pauseCheckInterval));
         }
+        atomic_store(&self->_pausing, false);
         [self->_checkpointer resume];
         pthread_mutex_unlock(&self->_lock);
         atomic_store(&self->_activityRunning, false);
@@ -1402,13 +1504,33 @@ static inline uint64_t HJMonotonicTime(void) {
     [_checkpointer closeInvalidating:NO];
     [self _dbClose]; // SQLite notices that the file has moved, and leaves the files now at its path alone
     _valueFormatRefused = NO;
-    if ([self _createDirectories] && [self _startupOpenLocked]) {
+    [self _openAgainLocked];
+}
+
+/// Opens the closed storage at its path, like at a launch. When that fails, the next attempt comes kMinReopenInterval
+/// later. But at once (up to kMaxQuickReopens times in a row) when the directory was removed meanwhile: removing it takes
+/// many steps, and one that is still going on takes the new database along. The next access then starts from nothing.
+- (BOOL)_openAgainLocked {
+    struct stat st;
+    BOOL made = [self _createDirectories];
+    _sawDatabase = stat(_dbPathForStat, &st) == 0;
+    if (made && [self _startupOpenLocked]) {
         _needsStartup = NO;
+        _quickReopens = 0;
         [self _didOpenLocked];
+        return YES;
+    }
+    _needsStartup = YES;
+    // Not for a database that could not be created (no permission, disk full): that one was never there.
+    BOOL removed = made && !_processLockFailed && !_valueFormatRefused && stat(_dbPathForStat, &st) != 0 && errno == ENOENT &&
+                   (_sawDatabase || (stat(_root.fileSystemRepresentation, &st) != 0 && errno == ENOENT));
+    if (removed && _quickReopens < kMaxQuickReopens) {
+        _quickReopens++;
+        _lastOpenErrorTime = 0;
     } else {
-        _needsStartup = YES;
         _lastOpenErrorTime = CACurrentMediaTime();
     }
+    return NO;
 }
 
 #pragma mark - Files
@@ -1534,13 +1656,14 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
         CFDictionaryValueCallBacks valueCallbacks = {0};
         _stmtCache = CFDictionaryCreateMutable(CFAllocatorGetDefault(), 0, &keyCallbacks, &valueCallbacks);
         _lastOpenErrorTime = 0;
+        _sawDatabase = YES; // SQLite has opened or created the file
         return YES;
     }
     if (_db) _api->close_v2(_db);
     _db = NULL;
     _lastSQLiteError = result;
     _lastOpenErrorTime = CACurrentMediaTime();
-    if (_errorLogsEnabled) NSLog(@"%s line:%d sqlite open failed (%d).", __FUNCTION__, __LINE__, result);
+    if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"%s line:%d sqlite open failed (%d).", __FUNCTION__, __LINE__, result);
     return NO;
 }
 
@@ -1569,7 +1692,7 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
     }
     // close_v2: the connection is released once nothing uses it any more (never fails with BUSY)
     int result = _api->close_v2(_db);
-    if (result != HJ_SQLITE_OK && _errorLogsEnabled) {
+    if (result != HJ_SQLITE_OK && atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) {
         NSLog(@"%s line:%d sqlite close failed (%d).", __FUNCTION__, __LINE__, result);
     }
     _db = NULL;
@@ -1601,6 +1724,7 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
     }
     if (![self _dbCheckFileIdentityBase] || ![self _dbCheckValueFormat]) return NO;
     [self _markDataDirectory];
+    [_checkpointer allowOpening];
     return YES;
 }
 
@@ -1663,6 +1787,7 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
     if (_valueFormatRefused) return NO;
     if (_needsStartup ? [self _createDirectories] && [self _startupOpenLocked] : ([self _dbOpen] && [self _dbInitialize])) return YES;
     [self _dbClose];
+    _lastOpenErrorTime = CACurrentMediaTime();
     if (_valueFormatRefused) return NO;
     int stored = [self _storedValueFormatReadOnly];
     if (stored == 0 || stored == _valueFormat) return YES;
@@ -1711,7 +1836,7 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
 
 /// The file ids in the index are inodes: they only mean something on the file system that wrote them. A restore from
 /// a backup or a move to another device recreates every file (new inodes): then the database file has a new inode too,
-/// and the stored ids are dropped (the rows are kept; their files are checked by size only until rewritten).
+/// and the stored ids are dropped (the rows are kept; their files are only checked to exist, not to be empty, until rewritten).
 - (BOOL)_dbCheckFileIdentityBase {
     struct stat st;
     _dbInode = 0;
@@ -1746,6 +1871,14 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
     return [self _dbExecute:@"pragma synchronous = normal; pragma fullfsync = 0; pragma checkpoint_fullfsync = 0;"];
 }
 
+- (BOOL)errorLogsEnabled {
+    return atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed);
+}
+
+- (void)setErrorLogsEnabled:(BOOL)errorLogsEnabled {
+    atomic_store_explicit(&_errorLogsEnabled, errorLogsEnabled, memory_order_relaxed);
+}
+
 - (HJKVStorageDurability)durability {
     return (HJKVStorageDurability)atomic_load(&_durability);
 }
@@ -1768,7 +1901,8 @@ static BOOL HJIsOwnTemporaryName(NSString *name) {
  are left alone, and the storage is not used (see _holdsForeignDataLocked). Any other failure may be temporary and loses
  nothing: no permission (data protection before the first unlock, or NSFileProtectionComplete while locked), disk full,
  I/O error, a lock held by another process. Then the storage is created anyway, unopened: reads miss, writes fail, and
- each access tries again (at most every kMinReopenInterval) until it opens.
+ each access tries again (at most every kMinReopenInterval) until it opens. Only a directory that is removed while the
+ storage is opened again does not count as such a failure at first (see _openAgainLocked).
  */
 
 /// Whether the database, if any, has the layout of 3.0.0 or later: 1 yes; 0 no (or there is none, or it is damaged);
@@ -1823,7 +1957,7 @@ static NSInteger HJParseVersion(NSString *text);
     NSString *versionPath = [_root stringByAppendingPathComponent:kStorageVersionFileName];
     NSError *error = nil;
     if ([kStorageVersion writeToFile:versionPath atomically:YES encoding:NSUTF8StringEncoding error:&error]) return;
-    if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ cannot be written now, a later opening does: %@", versionPath, error);
+    if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ cannot be written now, a later opening does: %@", versionPath, error);
 }
 
 /// Whether nothing of the directory may be removed: its files are not of this class, or the version file says it is of a
@@ -1896,7 +2030,7 @@ static NSInteger HJParseVersion(NSString *text) {
     BOOL ok = same && [self _installRebuiltIn:dir replacing:&db flushed:NO];
     close(dir);
     if (ok) NSLog(@"HJKVStorage: %@: the rebuilt database was put in place.", _root);
-    else if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@: the rebuilt database cannot be put in place now (errno %d); it is opened later.", _root, errno);
+    else if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@: the rebuilt database cannot be put in place now (errno %d); it is opened later.", _root, errno);
     return ok;
 }
 
@@ -1968,6 +2102,8 @@ static NSInteger HJParseVersion(NSString *text) {
         return NO;
     }
     if (renameat(dir, rebuilt, dir, db) != 0) return NO;
+    // In place, also when what follows fails or a later opening did this: rows may be lost, the others must be told.
+    if (_processLocked) _allKeysChanged = YES;
     // Keep the aside WAL until the new name is durable. A leftover on the next open is retained.
     if (![self _syncDirectory:dir]) return NO;
     unlinkat(dir, aside, 0);
@@ -1981,20 +2117,21 @@ static NSInteger HJParseVersion(NSString *text) {
     int error = 0;
     NSString *oldVersion = HJReadSmallTextFile(versionPath, &error);
     if (!oldVersion && error != ENOENT) {
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ cannot be read now (errno %d); nothing is removed, it is opened later.", versionPath, error);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ cannot be read now (errno %d); nothing is removed, it is opened later.", versionPath, error);
         return NO;
     }
     // An unknown text (damaged) is no version; a newer one is of a later release: nothing of it is changed.
     NSInteger version = HJParseVersion(oldVersion);
     if (version > kStorageVersion.integerValue) {
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ is of a later release (version %ld): it is not used, and nothing is removed.", _root, (long)version);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ is of a later release (version %ld): it is not used, and nothing is removed.", _root, (long)version);
         return NO;
     }
+    [_checkpointer closeInvalidating:NO]; // a flush while the storage was not open may have opened it
     if (![self _finishRebuildLocked]) return NO;
     BOOL missing = version < 0; // or empty: a power loss may leave that
     int current = missing ? [self _dbHasCurrentLayout] : version == kStorageVersion.integerValue;
     if (current < 0) {
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ has no version, and its database cannot be read now; nothing is removed, it is opened later.", _root);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ has no version, and its database cannot be read now; nothing is removed, it is opened later.", _root);
         return NO;
     }
     if (!current) {
@@ -2021,6 +2158,7 @@ static NSInteger HJParseVersion(NSString *text) {
         NSTimeInterval now = CACurrentMediaTime();
         if (_lastRepairTime > 0 && now - _lastRepairTime < kMinRepairInterval) return NO;
         int rebuilt = [self _rebuildLockedAtStartup:YES];
+        if (rebuilt > 0 && _processLocked) _allKeysChanged = YES; // not `resets`: the entries are kept
         _lastSQLiteError = 0;
         if (rebuilt > 0 && [self _dbOpen] && [self _dbInitialize]) {
             if (missing) [self _writeVersion];
@@ -2030,10 +2168,10 @@ static NSInteger HJParseVersion(NSString *text) {
         if (_valueFormatRefused) return NO;
         if (rebuilt == -1) _lastRepairTime = now;
         if (rebuilt < 0 || (rebuilt > 0 && !HJSQLiteIsCorruption(_lastSQLiteError))) return NO;
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ is damaged (%d): starting over.", _dbPath, result);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ is damaged (%d): starting over.", _dbPath, result);
         return [self _resetLocked];
     }
-    if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ cannot be opened now (%d); nothing is removed, it is opened later.", _dbPath, result);
+    if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ cannot be opened now (%d); nothing is removed, it is opened later.", _dbPath, result);
     return NO;
 }
 
@@ -2044,17 +2182,15 @@ static NSInteger HJParseVersion(NSString *text) {
     if (_valueFormatRefused) return NO;
     if (_needsStartup) {
         if (CACurrentMediaTime() - _lastOpenErrorTime < kMinReopenInterval) return NO;
-        if ([self _createDirectories] && [self _startupOpenLocked]) {
-            _needsStartup = NO;
-            [self _didOpenLocked];
-            return YES;
-        }
-        _lastOpenErrorTime = CACurrentMediaTime();
-        return NO;
+        // At once after a failure (see _openAgainLocked): the lock between processes may have been removed with the
+        // directory, and another process may have the new one, and the database there. The next access takes that lock first.
+        if (_lastOpenErrorTime == 0 && _processLocked && ![_processLock isCurrent]) return NO;
+        return [self _openAgainLocked];
     }
     if (CACurrentMediaTime() - _lastOpenErrorTime < kMinReopenInterval) return NO;
     if ([self _dbOpen] && [self _dbInitialize]) return YES;
     [self _dbClose];
+    _lastOpenErrorTime = CACurrentMediaTime();
     return NO;
 }
 
@@ -2065,7 +2201,7 @@ static NSInteger HJParseVersion(NSString *text) {
     if (result != HJ_SQLITE_OK) _lastSQLiteError = result;
     if (HJSQLiteIsCorruption(result)) [self _noteDamageLocked];
     if (error) {
-        if (_errorLogsEnabled) NSLog(@"%s line:%d sqlite exec error (%d): %s", __FUNCTION__, __LINE__, result, error);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"%s line:%d sqlite exec error (%d): %s", __FUNCTION__, __LINE__, result, error);
         _api->free(error);
     }
     return result == HJ_SQLITE_OK;
@@ -2089,7 +2225,7 @@ static NSInteger HJParseVersion(NSString *text) {
         int result = _api->prepare_v2(_db, sql.UTF8String, -1, &stmt, NULL);
         if (result != HJ_SQLITE_OK) {
             if (HJSQLiteIsCorruption(result)) [self _noteDamageLocked];
-            if (_errorLogsEnabled) NSLog(@"%s line:%d sqlite stmt prepare error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
+            if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"%s line:%d sqlite stmt prepare error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
             return NULL;
         }
         CFDictionarySetValue(_stmtCache, (__bridge const void *)sql, stmt);
@@ -2110,7 +2246,7 @@ static NSInteger HJParseVersion(NSString *text) {
     _api->reset(stmt); // releases the statement's read/write lock right away
     _api->clear_bindings(stmt);
     if (result != HJ_SQLITE_DONE) {
-        if (_errorLogsEnabled) NSLog(@"%s line:%d sqlite statement error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"%s line:%d sqlite statement error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
         return NO;
     }
     return YES;
@@ -2175,7 +2311,7 @@ static NSInteger HJParseVersion(NSString *text) {
            oldFile:(NSString **)oldFile
          oldFileID:(uint64_t *)oldFileID {
     const HJSQLiteAPI *api = _api;
-    int timestamp = (int)time(NULL);
+    int64_t timestamp = (int64_t)time(NULL);
     int64_t oldSize = 0;
     NSString *oldFilename = nil;
     int result = [self _dbReadRowForKey:key size:&oldSize filename:&oldFilename fileID:oldFileID];
@@ -2201,11 +2337,11 @@ static NSInteger HJParseVersion(NSString *text) {
     }];
     BOOL ok = removed && [self _dbRun:sql bind:^int(sqlite3_stmt *stmt) {
         int bound = HJBindCacheKey(api, stmt, 1, key);
-        if (bound == HJ_SQLITE_OK && filename.length) bound = api->bind_text(stmt, 2, filename.UTF8String, -1, HJ_SQLITE_TRANSIENT);
+        if (bound == HJ_SQLITE_OK && filename.length) bound = HJBindUTF8Text(api, stmt, 2, filename);
         if (bound == HJ_SQLITE_OK) bound = api->bind_int64(stmt, 3, size);
         if (bound == HJ_SQLITE_OK && inlineValue) bound = api->bind_blob(stmt, 4, inlineValue.bytes, (int)inlineValue.length, HJ_SQLITE_STATIC);
-        if (bound == HJ_SQLITE_OK) bound = api->bind_int(stmt, 5, timestamp);
-        if (bound == HJ_SQLITE_OK) bound = api->bind_int(stmt, 6, timestamp);
+        if (bound == HJ_SQLITE_OK) bound = api->bind_int64(stmt, 5, timestamp);
+        if (bound == HJ_SQLITE_OK) bound = api->bind_int64(stmt, 6, timestamp);
         if (bound == HJ_SQLITE_OK) bound = HJBindExtendedData(api, stmt, 7, extendedData);
         if (bound == HJ_SQLITE_OK && !inlineValue && fileID) bound = api->bind_int64(stmt, 8, (int64_t)fileID);
         if (bound == HJ_SQLITE_OK && unconfirmed) bound = api->bind_int64(stmt, 9, mark);
@@ -2237,7 +2373,7 @@ static NSInteger HJParseVersion(NSString *text) {
 - (BOOL)_dbFileNameIsReserved:(NSString *)filename {
     sqlite3_stmt *stmt = [self _dbPrepareStmt:@"select 1 from manifest where inline_data is null and filename = ?1 collate nocase limit 1;"];
     if (!stmt) return YES;
-    int result = _api->bind_text(stmt, 1, filename.UTF8String, -1, HJ_SQLITE_TRANSIENT);
+    int result = HJBindUTF8Text(_api, stmt, 1, filename);
     if (result == HJ_SQLITE_OK) result = [self _dbStep:stmt];
     _api->reset(stmt);
     return result != HJ_SQLITE_DONE;
@@ -2354,8 +2490,8 @@ static NSInteger HJParseVersion(NSString *text) {
 }
 
 /// Records an access in memory. Returns the access time.
-- (int)_touchKeyLocked:(NSString *)key {
-    int timestamp = (int)time(NULL);
+- (int64_t)_touchKeyLocked:(NSString *)key {
+    int64_t timestamp = (int64_t)time(NULL);
     _pendingAccess[key] = @(timestamp);
     if (_pendingAccess.count >= MAX(kMaxPendingAccessTimes, _pendingAccessFlushCount)) {
         // a read does not wait for another process: later, then
@@ -2376,7 +2512,7 @@ static NSInteger HJParseVersion(NSString *text) {
                                  : @"update manifest set last_access_time = ?1 where key = ?2;";
     [_pendingAccess enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSNumber *time, BOOL *stop) {
         ok = [self _dbRun:sql bind:^int(sqlite3_stmt *stmt) {
-            int bound = api->bind_int(stmt, 1, time.intValue);
+            int bound = api->bind_int64(stmt, 1, time.longLongValue);
             return bound == HJ_SQLITE_OK ? HJBindCacheKey(api, stmt, 2, key) : bound;
         }];
         *stop = !ok;
@@ -2488,7 +2624,7 @@ static NSInteger HJParseVersion(NSString *text) {
     }
     _api->reset(stmt);
     if (result == HJ_SQLITE_DONE) return !nameless || [self _dbCollectRowsWithoutKey:kRemoveBatchSize] ? keys : nil;
-    if (_errorLogsEnabled) NSLog(@"%s line:%d sqlite step error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
+    if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"%s line:%d sqlite step error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
     return nil;
 }
 
@@ -2508,22 +2644,77 @@ static NSInteger HJParseVersion(NSString *text) {
     _api->reset(stmt);
     if (nameless) return [self _dbCollectRowsWithoutKey:kRemoveBatchSize];
     if (result == HJ_SQLITE_ROW || result == HJ_SQLITE_DONE) return YES;
-    if (_errorLogsEnabled) NSLog(@"%s line:%d sqlite step error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
+    if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"%s line:%d sqlite step error (%d): %s", __FUNCTION__, __LINE__, result, _api->errmsg(_db));
     return NO;
 }
 
 /// Schedules a checkpoint on the checkpointer's connection (call with `_lock` held; coalesced).
 - (void)_scheduleCheckpointLocked {
     [self _scheduleIdleCheckpointLocked];
+    if (_deallocating) return; // closing merges the WAL; and no weak reference to self now
     _writesSinceCheckpoint = 0;
     _bytesSinceCheckpoint = 0;
     _HJKVCheckpointer *checkpointer = _checkpointer;
     if (_db) [checkpointer openIfNeeded];
+    if ([self _emptyLargeWALLocked]) return;
     if (atomic_exchange(&checkpointer->scheduled, true)) return;
+    __weak HJKVStorage *weakSelf = self;
     dispatch_async(_checkpointQueue, ^{
         atomic_store(&checkpointer->scheduled, false);
         [checkpointer checkpoint];
+        [weakSelf _limitWALSize];
     });
+}
+
+/// The background checkpoints do not keep up (they are slow, or the queue gets no CPU time while the device is busy), and
+/// no write waits for them: the WAL would grow without a bound. So the write that finds it twice as large as it should get
+/// empties it (call with `_lock` held, outside a transaction). YES when it did.
+/// Not on the main thread, which must not stop for the tens of milliseconds it takes: the next write on another thread does
+/// it, whatever the counts say (see _noteWriteLocked:). So there is no bound while only the main thread writes.
+/// A checkpoint of this process that is running is waited for: it copies what this one would have to. Nobody else is: when
+/// another connection reads the WAL, or another process merges it, it stays as it is until it has grown by _maxWALSize
+/// more. Until then every write would try again, and sync the files for nothing.
+- (BOOL)_emptyLargeWALLocked {
+    _emptyWALAtNextWrite = NO;
+    struct stat st;
+    if (!_db || stat(_walPathForStat, &st) != 0 || st.st_size <= 2 * _maxWALSize) {
+        _notEmptiedWALSize = 0;
+        return NO;
+    }
+    if (_notEmptiedWALSize > 0 && st.st_size < _notEmptiedWALSize + _maxWALSize) return NO;
+    if ([NSThread isMainThread]) {
+        _emptyWALAtNextWrite = YES;
+        return NO;
+    }
+    [_checkpointer pause];
+    BOOL emptied = [self _truncateWALLocked] == HJ_SQLITE_OK;
+    [_checkpointer resume];
+    _notEmptiedWALSize = emptied ? 0 : st.st_size;
+    return emptied;
+}
+
+/// Runs on the checkpoint queue, after a checkpoint. SQLite starts the WAL over (and cuts it back) only when a write
+/// finds all of it merged. While writes come faster than a checkpoint takes, none does, and the WAL would grow by all
+/// that is written until they stop. So a large one is emptied under the lock, where no write can come in between.
+- (void)_limitWALSize {
+    struct stat st;
+    if (stat(_walPathForStat, &st) != 0 || st.st_size <= _maxWALSize) return;
+    [_checkpointer checkpoint]; // what was written during the last one: leaves less to do under the lock
+    [self _lock];
+    if (_db && !_deallocating) [self _truncateWALLocked]; // somebody reads the WAL: the next checkpoint tries again
+    [self _unlock];
+}
+
+/// Merges what is left in the WAL and empties it (call with `_lock` held). Returns the SQLite result code.
+- (int)_truncateWALLocked {
+    // Without the busy timeout: a connection that reads the WAL (of another process, or a tool) would make this,
+    // and so everybody who needs `_lock` or the lock between processes, wait up to a second. Tried again later.
+    [self _dbExecute:@"pragma busy_timeout = 0;"];
+    int result = _api->wal_checkpoint_v2(_db, NULL, HJ_SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+    [self _dbExecute:kBusyTimeoutSQL];
+    _writesSinceCheckpoint = 0;
+    _bytesSinceCheckpoint = 0;
+    return result;
 }
 
 /// Once writes stop for kIdleCheckpointDelay, checkpoints the WAL and truncates it (call with `_lock` held; coalesced).
@@ -2565,13 +2756,7 @@ static NSInteger HJParseVersion(NSString *text) {
     // queue); only a flushManifest from another thread can overlap, and then this waits for its PASSIVE copy
     // (milliseconds; at most the busy timeout, after which the truncate is skipped).
     if (_db && _writeSerial == serial && !_deallocating) {
-        // Without the busy timeout: a connection that reads the WAL (of another process, or a tool) would make this,
-        // and so everybody who needs `_lock` or the lock between processes, wait up to a second. Tried again later.
-        [self _dbExecute:@"pragma busy_timeout = 0;"];
-        int result = _api->wal_checkpoint_v2(_db, NULL, HJ_SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
-        [self _dbExecute:kBusyTimeoutSQL];
-        _writesSinceCheckpoint = 0;
-        _bytesSinceCheckpoint = 0;
+        int result = [self _truncateWALLocked];
         if ((result & 0xFF) == 5 /* SQLITE_BUSY */ && _idleCheckpointRetries < kIdleCheckpointRetries && !_idleCheckpointScheduled) {
             _idleCheckpointRetries++;
             _idleCheckpointScheduled = YES;
@@ -2586,18 +2771,39 @@ static NSInteger HJParseVersion(NSString *text) {
     [self _scheduleIdleCheckpointLocked];
     _writesSinceCheckpoint++;
     _bytesSinceCheckpoint += bytes;
-    if (_writesSinceCheckpoint >= kCheckpointWriteCount || _bytesSinceCheckpoint >= kCheckpointWriteBytes) {
+    if (_writesSinceCheckpoint >= kCheckpointWriteCount || _bytesSinceCheckpoint >= kCheckpointWriteBytes ||
+        (_emptyWALAtNextWrite && ![NSThread isMainThread])) {
         [self _scheduleCheckpointLocked];
     }
 }
 
 /// Wipes everything (call with `_lock` held): database and data files. Reopens the database.
+/// NO with nothing removed when the database cannot be deleted: the old one is then open again, if it was.
+/// Whenever it leaves the storage closed, the next access opens it like a launch (_needsStartup): only that repairs a
+/// damaged database and makes missing directories, and it removes nothing that may only be out of reach for now.
 - (BOOL)_resetLocked {
     if (_processLockFailed || [self _mustKeepDirectoryLocked]) return NO;
+    BOOL wasOpen = _db != NULL;
+    NSDictionary *pendingAccess = _pendingAccess.copy;
     [_pendingAccess removeAllObjects]; // nothing to keep
     [_checkpointer closeInvalidating:NO];
     [self _dbClose];
-    for (NSString *name in @[kDBFileName, kDBShmFileName, kDBWalFileName, kDBRebuiltFileName, kDBWalAsideFileName, kDBWalRecoveryFileName]) {
+    // First and alone: while it is there, its WAL and the data files belong to it.
+    if (!HJUnlink(_dbPath) && errno != ENOENT) {
+        NSLog(@"HJKVStorage: %@ cannot be deleted (errno %d): nothing is removed.", _dbPath, errno);
+        if (wasOpen) {
+            if ([self _dbOpen] && [self _dbInitialize]) {
+                [_pendingAccess setDictionary:pendingAccess];
+            } else {
+                [self _dbClose];
+                _needsStartup = YES;
+                _lastOpenErrorTime = CACurrentMediaTime();
+            }
+        }
+        return NO; // the totals are counted again: _dbClose
+    }
+    _sawDatabase = NO; // should the new one not be created, nobody else has removed it
+    for (NSString *name in @[kDBShmFileName, kDBWalFileName, kDBRebuiltFileName, kDBWalAsideFileName, kDBWalRecoveryFileName]) {
         HJUnlink([_root stringByAppendingPathComponent:name]);
     }
     [self _fileMoveAllToTrash];
@@ -2615,8 +2821,11 @@ static NSInteger HJParseVersion(NSString *text) {
         _itemSize = 0;
         _totalsValid = YES;
         _needsStartup = NO; // nothing left to check (removeAllItems while unopened)
+        _quickReopens = 0;
     } else {
         [self _dbClose];
+        _needsStartup = YES;
+        _lastOpenErrorTime = CACurrentMediaTime();
     }
     return ok;
 }
@@ -2662,6 +2871,7 @@ static NSInteger HJParseVersion(NSString *text) {
         _needsStartup = YES; // the next access does it, or opens what is there now
         _lastOpenErrorTime = CACurrentMediaTime();
     } else if (rebuilt > 0) {
+        if (_processLocked) _allKeysChanged = YES; // not `resets`: the entries are kept
         if ([self _dbOpen] && [self _dbInitialize]) {
             [self _didOpenLocked];
         } else {
@@ -2714,13 +2924,13 @@ static NSInteger HJParseVersion(NSString *text) {
     if (result <= 0) {
         unlinkat(dir, newName.fileSystemRepresentation, 0);
         close(dir);
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ is damaged and could not be rebuilt (%@).", _dbPath, result ? @"tried again later" : @"nothing can be read");
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ is damaged and could not be rebuilt (%@).", _dbPath, result ? @"tried again later" : @"nothing can be read");
         return result;
     }
     if (![self _syncDirectory:dir]) { // the staged name may not be on the disk: the old WAL must stay
         unlinkat(dir, kDBRebuiltFileName.fileSystemRepresentation, 0);
         close(dir);
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ is damaged and could not be rebuilt (tried again later).", _dbPath);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ is damaged and could not be rebuilt (tried again later).", _dbPath);
         return -1;
     }
     NSDictionary *pendingAccess = _pendingAccess.copy; // kept for the new database
@@ -2728,7 +2938,6 @@ static NSInteger HJParseVersion(NSString *text) {
     [_checkpointer closeInvalidating:NO];
     [self _dbClose];
     BOOL installed = (!_installHook || _installHook(1)) && [self _isStillDB:&oldDB in:dir] && [self _installRebuiltIn:dir replacing:&oldDB flushed:YES];
-    [_checkpointer closeInvalidating:NO]; // it may have opened the old one again meanwhile
     [_pendingAccess setDictionary:pendingAccess];
     if (!installed) {
         struct stat st;
@@ -2744,7 +2953,7 @@ static NSInteger HJParseVersion(NSString *text) {
             unlinkat(dir, kDBRebuiltFileName.fileSystemRepresentation, 0);
         }
         close(dir);
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: the rebuilt %@ is not in place yet (errno %d).", _dbPath, errno);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: the rebuilt %@ is not in place yet (errno %d).", _dbPath, errno);
         return -2;
     }
     close(dir);
@@ -2993,7 +3202,7 @@ static NSInteger HJParseVersion(NSString *text) {
     if (source) {
         if (renamex_np(tempPath.fileSystemRepresentation, source.fileSystemRepresentation, RENAME_EXCL) == 0) return;
         if (errno == EXDEV && [_fileManager moveItemAtPath:tempPath toPath:source error:NULL]) return;
-        if (_errorLogsEnabled) NSLog(@"HJKVStorage: %@ was not stored, and cannot be put back.", source);
+        if (atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) NSLog(@"HJKVStorage: %@ was not stored, and cannot be put back.", source);
     }
     HJUnlink(tempPath);
 }
@@ -3027,8 +3236,8 @@ static NSInteger HJParseVersion(NSString *text) {
                 item.key = key;
                 item.filename = HJColumnString(api, stmt, 0);
                 item.size = api->column_int64(stmt, 1);
-                item.modTime = api->column_int(stmt, 2);
-                item.accessTime = api->column_int(stmt, 3);
+                item.modTime = api->column_int64(stmt, 2);
+                item.accessTime = api->column_int64(stmt, 3);
                 if (readExt && !api->column_int(stmt, 7)) {
                     const void *bytes = api->column_blob(stmt, 4);
                     int length = api->column_bytes(stmt, 4);
@@ -3044,7 +3253,7 @@ static NSInteger HJParseVersion(NSString *text) {
                     int length = api->column_bytes(stmt, 8);
                     if (bytes && length > 0) item.value = [NSData dataWithBytes:bytes length:length];
                 }
-            } else if (result != HJ_SQLITE_DONE && _errorLogsEnabled) {
+            } else if (result != HJ_SQLITE_DONE && atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) {
                 NSLog(@"%s line:%d sqlite query error (%d): %s", __FUNCTION__, __LINE__, result, api->errmsg(_db));
             }
             api->reset(stmt);
@@ -3070,7 +3279,7 @@ static NSInteger HJParseVersion(NSString *text) {
             item.accessTime = [self _touchKeyLocked:key];
         } else {
             NSNumber *pending = _pendingAccess[key];
-            if (pending) item.accessTime = pending.intValue;
+            if (pending) item.accessTime = pending.longLongValue;
         }
         [self _unlock];
 
@@ -3082,24 +3291,24 @@ static NSInteger HJParseVersion(NSString *text) {
             uint64_t readID = 0;
             int64_t readSize = 0;
             NSData *value = HJReadFile(filePath, &readID, &readSize);
-            // another file than the row's: see "File identity"
-            missing = value == nil || !HJFileIDMatches(fileID, readID);
+            // another file than the row's, or not all of it: see "File identity"
+            missing = value == nil || !HJFileMatchesRow(fileID, item.size, readID, readSize);
             if (!missing) item.value = value;
         } else if (checkValue) {
-            struct stat st;
-            missing = !HJStatDataFile(filePath, &st) || !HJFileIDMatches(fileID, (uint64_t)st.st_ino);
+            missing = !HJIsFileOfRow(filePath, fileID, item.size);
         }
         if (!missing) return item;
 
         // gone: removed or replaced meanwhile, or lost (or not the row's file). Drop the row only if it is unchanged
-        // and still points to a missing file, or to a file that is not its own.
+        // and still points to a missing file, or to a file that is not its own or not complete.
         [self _lockForChange];
         NSString *filename = nil;
         uint64_t currentID = 0;
-        BOOL found = [self _dbRowForKey:key size:NULL filename:&filename fileID:&currentID];
-        struct stat st;
+        int64_t currentSize = 0;
+        BOOL found = [self _dbRowForKey:key size:&currentSize filename:&filename fileID:&currentID];
+        // (the size of the row now: a new file may have the id and the name of a removed one)
         BOOL stillMissing = found && [filename isEqualToString:item.filename] && currentID == fileID
-                            && (!HJStatDataFile(filePath, &st) || !HJFileIDMatches(fileID, (uint64_t)st.st_ino));
+                            && !HJIsFileOfRow(filePath, fileID, currentSize);
         // Retire the broken row and leave files still referenced by other rows.
         if (stillMissing) [self _dbRemoveKeyLocked:key];
         [self _unlock];
@@ -3192,12 +3401,9 @@ static NSInteger HJParseVersion(NSString *text) {
             for (NSString *key in suspects) {
                 NSString *filename = nil;
                 uint64_t fileID = 0;
-                if (![self _dbRowForKey:key size:NULL filename:&filename fileID:&fileID] || filename.length == 0) continue;
-                struct stat st;
-                if (!HJStatDataFile([self _filePathForName:filename], &st) ||
-                    !HJFileIDMatches(fileID, (uint64_t)st.st_ino)) {
-                    [broken addObject:key];
-                }
+                int64_t size = 0;
+                if (![self _dbRowForKey:key size:&size filename:&filename fileID:&fileID] || filename.length == 0) continue;
+                if (!HJIsFileOfRow([self _filePathForName:filename], fileID, size)) [broken addObject:key];
             }
             if (broken.count) {
                 // the files were looked up by path: in the directory of this index only if it is still there now
@@ -3254,7 +3460,7 @@ static NSInteger HJParseVersion(NSString *text) {
         }
         [self _unlock];
     }
-    if ((brokenRows || orphanFiles) && _errorLogsEnabled) {
+    if ((brokenRows || orphanFiles) && atomic_load_explicit(&_errorLogsEnabled, memory_order_relaxed)) {
         NSLog(@"HJKVStorage: %@: removed %lu rows without their data file, %lu data files without a row.",
               _path, (unsigned long)brokenRows, (unsigned long)orphanFiles);
     }
@@ -3278,7 +3484,8 @@ static NSInteger HJParseVersion(NSString *text) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [closer _closeWaiting:YES]; });
     }
     free(_dbPathForStat);
-    pthread_mutex_destroy(&_lock);
+    free(_walPathForStat);
+    if (_lockInitialized) pthread_mutex_destroy(&_lock);
 }
 
 - (instancetype)init {
@@ -3295,11 +3502,12 @@ static NSInteger HJParseVersion(NSString *text) {
 /// Takes over what `_closeWaiting:` needs from `storage`, which is being deallocated: it has no database afterwards.
 - (instancetype)_initForClosing:(__unsafe_unretained HJKVStorage *)storage {
     self = [super init];
-    pthread_mutex_init(&_lock, NULL);
+    if (!self) return nil;
+    _lockInitialized = (pthread_mutex_init(&_lock, NULL) == 0);
     _deallocating = YES;
     _api = storage->_api;
     _type = storage->_type;
-    _errorLogsEnabled = storage->_errorLogsEnabled;
+    atomic_init(&_errorLogsEnabled, atomic_load_explicit(&storage->_errorLogsEnabled, memory_order_relaxed));
     _db = storage->_db;
     storage->_db = NULL;
     _stmtCache = storage->_stmtCache;
@@ -3311,6 +3519,7 @@ static NSInteger HJParseVersion(NSString *text) {
     storage->_processLock = nil;
     _keyChanges = storage->_keyChanges; // keeps the lock
     _activityWake = storage->_activityWake;
+    _activityStartTimeout = storage->_activityStartTimeout;
     atomic_store(&_maySuspend, _activityWake != nil); // also in an app: it may go to the background until this is closed
     return self;
 }
@@ -3392,6 +3601,7 @@ static NSInteger HJParseVersion(NSString *text) {
     path = _root = HJResolvedPath(path);
     _dbPath = [path stringByAppendingPathComponent:kDBFileName];
     _dbPathForStat = strdup(_dbPath.fileSystemRepresentation);
+    _walPathForStat = strdup([path stringByAppendingPathComponent:kDBWalFileName].fileSystemRepresentation);
     _dataPath = [path stringByAppendingPathComponent:kDataDirectoryName];
     _trashPath = [path stringByAppendingPathComponent:kTrashDirectoryName];
     _tempPath = [path stringByAppendingPathComponent:kTempDirectoryName];
@@ -3400,12 +3610,14 @@ static NSInteger HJParseVersion(NSString *text) {
     _pendingAccess = [NSMutableDictionary new];
     _checkpointer = [[_HJKVCheckpointer alloc] initWithAPI:api dbPath:_dbPath];
     _checkpointQueue = dispatch_queue_create("com.hj.cache.disk.checkpoint", DISPATCH_QUEUE_SERIAL);
-    _errorLogsEnabled = YES;
+    _maxWALSize = kMaxWALSize;
+    _ownerPatience = kOwnerPatience;
+    atomic_init(&_errorLogsEnabled, true);
     // Fair lock: back-to-back removals (or writes) must not starve readers, and vice versa.
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
-    pthread_mutex_init(&_lock, &attr);
+    _lockInitialized = (pthread_mutex_init(&_lock, &attr) == 0);
     pthread_mutexattr_destroy(&attr);
 
     if (![self _createDirectories]) return nil;
@@ -3452,7 +3664,9 @@ static NSInteger HJParseVersion(NSString *text) {
 #pragma mark - Save Items
 
 - (BOOL)saveItem:(HJKVStorageItem *)item {
-    return [self saveItemWithKey:item.key value:item.value
+    NSData *value = item.value;
+    if (!value) return NO;
+    return [self saveItemWithKey:item.key value:value
                         filename:item.filename extendedData:item.extendedData];
 }
 
@@ -3467,7 +3681,11 @@ static NSInteger HJParseVersion(NSString *text) {
     if (!HJIsKey(key) || value.length == 0) return NO;
     if (_type == HJKVStorageTypeFile && filename.length == 0) return NO;
     if ((int64_t)extendedData.length > kMaxInlineLength) return NO;
-    if ([self _storesFileForFilename:filename] && !HJIsDataFilename(filename)) return NO;
+    if ([self _storesFileForFilename:filename]) {
+        if (!HJIsDataFilename(filename)) return NO;
+    } else if (filename.length > 0 && [filename lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 0) {
+        return NO;
+    }
 
     if ([self _storesFileForFilename:filename]) {
         // the bytes are written without holding the lock
@@ -3496,7 +3714,11 @@ static NSInteger HJParseVersion(NSString *text) {
     if (!HJIsKey(key) || path.length == 0) return NO;
     if (_type == HJKVStorageTypeFile && filename.length == 0) return NO;
     if ((int64_t)extendedData.length > kMaxInlineLength) return NO;
-    if ([self _storesFileForFilename:filename] && !HJIsDataFilename(filename)) return NO;
+    if ([self _storesFileForFilename:filename]) {
+        if (!HJIsDataFilename(filename)) return NO;
+    } else if (filename.length > 0 && [filename lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 0) {
+        return NO;
+    }
 
     if (![self _storesFileForFilename:filename]) {
         // stored inline: read (mapped) before taking the lock
@@ -3730,13 +3952,17 @@ static NSInteger HJParseVersion(NSString *text) {
 
 - (BOOL)removeItemForKeys:(NSArray<NSString *> *)keys {
     if (keys.count == 0) return NO;
-    if (keys.count <= kRemoveBatchSize) {
+    // One that cannot be a key has no entry, and must not keep the others from being removed. NO then, like removeItemForKey:.
+    NSMutableArray<NSString *> *all = [NSMutableArray arrayWithCapacity:keys.count];
+    for (NSString *key in keys) if (HJIsKey(key)) [all addObject:key];
+    BOOL valid = all.count == keys.count;
+    if (all.count <= kRemoveBatchSize) {
+        if (all.count == 0) return NO;
         [self _lockForChange];
-        BOOL ok = [self _dbRemoveKeysLocked:keys];
+        BOOL ok = [self _dbRemoveKeysLocked:all];
         [self _unlock];
-        return ok;
+        return ok && valid;
     }
-    NSArray *all = [keys copy];
     __block NSUInteger next = 0, replacedCount = 0, resetCount = 0;
     return [self _removeInBatches:^NSArray *(BOOL *ok) {
         if (next == all.count) return nil;
@@ -3753,7 +3979,7 @@ static NSInteger HJParseVersion(NSString *text) {
         next += length;
         // a full last slice: the next round finds nothing and stops
         return slice;
-    }];
+    }] && valid;
 }
 
 /// Up to kRemoveBatchSize keys of `sql` (one int64 parameter, a `limit` of the batch size). Call with `_lock` held.
@@ -3773,9 +3999,9 @@ static NSInteger HJParseVersion(NSString *text) {
     }];
 }
 
-- (BOOL)removeItemsEarlierThanTime:(int)time {
+- (BOOL)removeItemsEarlierThanTime:(int64_t)time {
     if (time <= 0) return YES;
-    if (time == INT_MAX) return [self removeAllItems];
+    if (time == INT64_MAX) return [self removeAllItems];
     NSString *sql = [NSString stringWithFormat:@"select key from manifest where last_access_time < ?1 limit %lu;", (unsigned long)kRemoveBatchSize];
     return [self _removeInBatches:^NSArray *(BOOL *ok) {
         // accesses since the last batch count
@@ -3909,15 +4135,19 @@ static NSInteger HJParseVersion(NSString *text) {
     if (!HJIsKey(key)) return nil;
     NSString *filename = nil;
     uint64_t fileID = 0;
+    int64_t size = 0;
     [self _lockForReading];
-    BOOL found = [self _dbRowForKey:key size:NULL filename:&filename fileID:&fileID];
+    BOOL found = [self _dbRowForKey:key size:&size filename:&filename fileID:&fileID];
     [self _unlock];
     // `filename` is only set for a row without an inline value, i.e. one that owns a data file
     if (!found || filename.length == 0) return nil;
     NSString *path = [self _filePathForName:filename];
     struct stat st;
     if (!HJStatDataFile(path, &st) || !HJFileIDMatches(fileID, (uint64_t)st.st_ino)) return nil;
-    return path;
+    if (HJFileMatchesRow(fileID, size, (uint64_t)st.st_ino, (int64_t)st.st_size)) return path;
+    // not all of the value: removes the row, if it is still so
+    (void)[self _itemForKey:key readValue:NO checkValue:YES readExt:NO updateAccess:NO];
+    return nil;
 }
 
 - (nullable NSData *)getItemValueForKey:(NSString *)key {

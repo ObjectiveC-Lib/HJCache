@@ -109,24 +109,28 @@ static inline uint64_t HJCommonCacheSnapshot(const HJCommonCacheStripe *stripe, 
 @interface _HJCommonCacheKeyWrite : NSObject {
 @public
     pthread_mutex_t mutex;          // held during the disk change
+    BOOL mutexInitialized;
     NSUInteger stripe;              // index of its stripe
     NSMutableIndexSet *waiting;     // sequence numbers of the writes whose disk change has not run yet (stripe lock)
     uint64_t landed;                // sequence number of the latest successful disk change (mutex)
     NSMutableArray<_HJCommonCacheWriteCandidate *> *candidates; // in ascending sequence order (mutex)
     NSUInteger keptBytes;           // total `size` of the candidates (mutex)
     NSUInteger users;               // writes in progress (stripe lock)
+    uint64_t epoch;                 // of the latest write (stripe lock)
     uint64_t removal;               // sequence number of the latest removal, until it or a later write has ended; else 0 (stripe lock)
 }
 @end
 @implementation _HJCommonCacheKeyWrite
 - (instancetype)init {
     self = [super init];
-    pthread_mutex_init(&mutex, NULL);
-    waiting = [NSMutableIndexSet new];
+    if (self) {
+        mutexInitialized = (pthread_mutex_init(&mutex, NULL) == 0);
+        waiting = [NSMutableIndexSet new];
+    }
     return self;
 }
 - (void)dealloc {
-    pthread_mutex_destroy(&mutex);
+    if (mutexInitialized) pthread_mutex_destroy(&mutex);
 }
 @end
 
@@ -167,6 +171,7 @@ typedef struct {
     NSInteger _queuedClears;    // async removeAll not done yet (_epochLock)
     _Atomic(NSUInteger) _keptBytes; // total keptBytes of all keys; only grows on the disk queue (see _diskChangeForKey:)
     pthread_rwlock_t _diskLock; // key disk changes: read; removeAll disk wipe: write
+    BOOL _diskLockInitialized;
     os_unfair_lock _readsLock;
     NSMutableDictionary<NSString *, _HJCommonCachePendingRead *> *_pendingReads;
 }
@@ -226,7 +231,7 @@ typedef struct {
         _keyWrites[i] = [NSMutableDictionary new];
     }
     _epochLock = OS_UNFAIR_LOCK_INIT;
-    pthread_rwlock_init(&_diskLock, NULL);
+    _diskLockInitialized = (pthread_rwlock_init(&_diskLock, NULL) == 0);
     _readsLock = OS_UNFAIR_LOCK_INIT;
     _pendingReads = [NSMutableDictionary new];
 
@@ -240,7 +245,7 @@ typedef struct {
 #pragma clang diagnostic pop
 
 - (void)dealloc {
-    if (_diskCache) pthread_rwlock_destroy(&_diskLock);
+    if (_diskLockInitialized) pthread_rwlock_destroy(&_diskLock);
 }
 
 + (instancetype)cacheWithName:(NSString *)name {
@@ -374,6 +379,7 @@ typedef struct {
         _keyWrites[index][key] = write;
     }
     write->users++;
+    write->epoch = ticket->epoch;
     ticket->sequence = ++stripe->sequence;
     [write->waiting addIndex:(NSUInteger)ticket->sequence];
     if (removal) write->removal = ticket->sequence;
@@ -522,9 +528,10 @@ typedef struct {
 
 /// Publish the new epoch, detach memory and reserve the disk barrier together. A synchronous wipe
 /// takes the disk lock first, matching the disk -> stripe lock order used by key writes.
+/// `change` returns whether the disk was wiped; it only matters with `clearMemory` NO (see _clearMemoryAfterFailedWipe).
 - (void)_removeAllQueued:(BOOL)queued
              clearMemory:(BOOL)clearMemory
-              diskChange:(dispatch_block_t)change
+              diskChange:(BOOL (^)(void))change
               completion:(nullable dispatch_block_t)completion {
     if (!queued) pthread_rwlock_wrlock(&_diskLock);
     for (NSUInteger i = 0; i < kHJStripeCount; i++) {
@@ -540,7 +547,7 @@ typedef struct {
     if (queued) {
         [_diskCache _writeAsync:^{
             pthread_rwlock_wrlock(&self->_diskLock);
-            change();
+            if (!change() && !clearMemory) [self _clearMemoryAfterFailedWipe];
             pthread_rwlock_unlock(&self->_diskLock);
             os_unfair_lock_lock(&self->_epochLock);
             self->_queuedClears--;
@@ -559,6 +566,26 @@ typedef struct {
     }
     // A value's dealloc can synchronously write to this cache.
     if (release) release();
+}
+
+/// A removeAll that leaves memory alone could not wipe the disk. The writes asked for before it are skipped all the same,
+/// so memory may have values the disk never gets, over older ones. Memory lets go of all but the keys written after
+/// the removeAll: their writes wait for their turn on the disk behind it (call on the disk queue, in that turn).
+- (void)_clearMemoryAfterFailedWipe {
+    NSMutableArray<NSString *> *later = [NSMutableArray new];
+    dispatch_block_t release = nil;
+    for (NSUInteger i = 0; i < kHJStripeCount; i++) os_unfair_lock_lock(&_stripes[i].lock);
+    os_unfair_lock_lock(&_epochLock);
+    uint64_t epoch = _epoch;
+    os_unfair_lock_unlock(&_epochLock);
+    for (NSUInteger i = 0; i < kHJStripeCount; i++) {
+        [_keyWrites[i] enumerateKeysAndObjectsUsingBlock:^(NSString *key, _HJCommonCacheKeyWrite *write, BOOL *stop) {
+            if (write->epoch == epoch) [later addObject:key];
+        }];
+    }
+    [_memoryCache _removeAllObjectsExceptForKeys:later releaseAfter:&release];
+    for (NSUInteger i = kHJStripeCount; i > 0; i--) os_unfair_lock_unlock(&_stripes[i - 1].lock);
+    if (release) dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), release); // a dealloc may write the cache
 }
 
 #pragma mark - Ordered writes of the SDWebImage bridge
@@ -745,6 +772,7 @@ typedef struct {
         // archived outside of the locks: customArchiveBlock is user code
         BOOL removing = object == nil;
         NSData *value = removing || !storable ? nil : [diskCache _archiveObject:object];
+        if (value) [memoryCache _finalizeCost:value.length forKey:key writeToken:costToken];
         // one that cannot be archived is not kept for a later one: it fails now (as storeObject:forKey:)
         BOOL archived = removing || value != nil;
         NSString *filename = [diskCache _customFilenameForKey:key size:value.length];
@@ -752,7 +780,6 @@ typedef struct {
         [self _diskChangeForKey:key write:write ticket:ticket keepable:archived size:size onDiskQueue:YES change:^BOOL{
             if (removing) return [diskCache storeObject:nil forKey:key];
             if (!value || ![diskCache _storeArchivedValue:value extendedData:extendedData forKey:key filename:filename]) return NO;
-            [memoryCache _finalizeCost:value.length forKey:key writeToken:costToken];
             return YES;
         } done:archived || !completion ? completion : ^(BOOL ok) { completion(NO); }];
     }];
@@ -782,11 +809,11 @@ typedef struct {
 }
 
 - (void)removeAllObjects {
-    [self _removeAllQueued:NO clearMemory:YES diskChange:^{ [self->_diskCache removeAllObjects]; } completion:nil];
+    [self _removeAllQueued:NO clearMemory:YES diskChange:^BOOL{ [self->_diskCache removeAllObjects]; return YES; } completion:nil];
 }
 
 - (void)removeAllObjectsWithBlock:(void(^)(void))block {
-    [self _removeAllQueued:YES clearMemory:YES diskChange:^{ [self->_diskCache removeAllObjects]; } completion:block];
+    [self _removeAllQueued:YES clearMemory:YES diskChange:^BOOL{ [self->_diskCache removeAllObjects]; return YES; } completion:block];
 }
 
 /// `progress` and `end` are called in order on a private serial queue (not while the disk is locked for the wipe).
@@ -795,12 +822,13 @@ typedef struct {
     HJDiskCache *diskCache = _diskCache;
     dispatch_queue_t callbacks = dispatch_queue_create("com.hj.cache.common.removeall", DISPATCH_QUEUE_SERIAL);
     __block BOOL failed = YES;
-    [self _removeAllQueued:YES clearMemory:YES diskChange:^{
+    [self _removeAllQueued:YES clearMemory:YES diskChange:^BOOL{
         [diskCache _removeAllObjectsNowWithProgressBlock:progress ? ^(int removedCount, int totalCount) {
             dispatch_async(callbacks, ^{ progress(removedCount, totalCount); });
         } : nil endBlock:^(BOOL error) {
             failed = error;
         }];
+        return !failed;
     } completion:^{
         if (end) dispatch_async(callbacks, ^{ end(failed); });
     }];

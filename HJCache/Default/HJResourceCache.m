@@ -298,6 +298,7 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
 
 @implementation HJResourceCache {
     pthread_mutex_t _lock;
+    BOOL _lockInitialized;
     NSMutableArray<HJResourceType> *_types;                                         // registration order
     NSMutableDictionary<HJResourceType, HJResourceBucketConfiguration *> *_configs;
     NSMutableDictionary<HJResourceType, HJDiskCache *> *_disks;                     // opened buckets
@@ -339,7 +340,7 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
     if (!self) return nil;
     _multiProcess = multiProcess;
     _path = [path copy];
-    pthread_mutex_init(&_lock, NULL);
+    _lockInitialized = (pthread_mutex_init(&_lock, NULL) == 0);
     _types = [NSMutableArray new];
     _configs = [NSMutableDictionary new];
     _disks = [NSMutableDictionary new];
@@ -380,7 +381,7 @@ static const void *const kHJResourceQueueKey = &kHJResourceQueueKey;
 #pragma clang diagnostic pop
 
 - (void)dealloc {
-    pthread_mutex_destroy(&_lock);
+    if (_lockInitialized) pthread_mutex_destroy(&_lock);
 }
 
 - (void)_addType:(HJResourceType)type configuration:(HJResourceBucketConfiguration *)config {
@@ -839,8 +840,9 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
             });
         }];
     } else {
-        [self _exportVideo:asset handler:^(NSString *exportedPath, NSString *exportedExt, BOOL temporary, NSURL *originalURL) {
+        [self _exportVideo:asset handler:^(NSString *exportedPath, NSString *exportedExt, BOOL temporary, AVURLAsset *original) {
             dispatch_async(self->_queue, ^{
+                NSURL *originalURL = original.URL; // the block keeps the asset: see _exportVideo:handler:
                 BOOL current = [self _isPendingWrite:write forKey:key type:type];
                 NSString *path = exportedPath ?: originalURL.path;
                 BOOL ok = path.length > 0;
@@ -884,20 +886,19 @@ static void HJComplete(void (^completion)(HJResourceType, BOOL), HJResourceType 
     return ok;
 }
 
-/// The file of the video per `videoAssetStorage` (see "Asset to file" in HJVideoCache.m); the asset's original file
-/// URL too, used when that gave nothing.
-- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *path, NSString *ext, BOOL temporary, NSURL *originalURL))handler {
+/// The file of the video per `videoAssetStorage` (see "Asset to file" in HJVideoCache.m); the asset too when it is a file
+/// itself, whose URL is used when that gave nothing. That file (which `path` may be too) belongs to Photos, and may only
+/// be readable as long as the asset lives: whoever copies it later keeps the asset until then.
+- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *path, NSString *ext, BOOL temporary, AVURLAsset *original))handler {
     PHVideoRequestOptions *options = [PHVideoRequestOptions new];
     options.networkAccessAllowed = YES;
     HJVideoAssetStorage storage = self.videoAssetStorage;
     [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:options
         resultHandler:^(AVAsset *avAsset, AVAudioMix *audioMix, NSDictionary *info) {
-        NSURL *originalURL = nil;
-        if ([avAsset isKindOfClass:[AVURLAsset class]] && ((AVURLAsset *)avAsset).URL.isFileURL) {
-            originalURL = ((AVURLAsset *)avAsset).URL;
-        }
+        AVURLAsset *original = nil;
+        if ([avAsset isKindOfClass:[AVURLAsset class]] && ((AVURLAsset *)avAsset).URL.isFileURL) original = (AVURLAsset *)avAsset;
         _HJVideoFileForAsset(avAsset, storage, ^(NSString *path, NSString *ext, BOOL temporary) {
-            handler(path, ext, temporary, originalURL);
+            handler(path, ext, temporary, original);
         });
     }];
 }

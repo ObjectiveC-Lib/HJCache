@@ -47,7 +47,7 @@ static NSData *HJSDUnwrapLegacyValue(NSData *value) {
 }
 
 - (void)setSd_config:(SDImageCacheConfig *)sd_config {
-    objc_setAssociatedObject(self, @selector(sd_config), sd_config, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, @selector(sd_config), sd_config, OBJC_ASSOCIATION_RETAIN);
 }
 
 #pragma mark - SDDiskCache
@@ -100,8 +100,8 @@ static NSData *HJSDUnwrapLegacyValue(NSData *value) {
     NSTimeInterval ageLimit = self.sd_config.maxDiskAge;
     NSUInteger sizeLimit = self.sd_config.maxDiskSize;
     
-    // In SDWebImage 0 (or a negative age) means "no limit"; in HJDiskCache it would wipe everything.
-    if (ageLimit > 0) [self trimToAge:ageLimit];
+    // In SDWebImage a negative maxDiskAge means "no limit" and 0 expires all entries; maxDiskSize 0 means "no limit".
+    if (ageLimit >= 0) [self trimToAge:ageLimit];
     if (sizeLimit > 0) [self trimToCost:sizeLimit];
 }
 
@@ -118,8 +118,9 @@ static NSData *HJSDUnwrapLegacyValue(NSData *value) {
     return [[self.path stringByAppendingPathComponent:@"data"] stringByAppendingPathComponent:filename];
 }
 
-- (NSInteger)totalSize {
-    return [self totalCost];
+- (NSUInteger)totalSize {
+    NSInteger cost = [self totalCost];
+    return cost > 0 ? (NSUInteger)cost : 0;
 }
 
 #pragma mark - Raw data

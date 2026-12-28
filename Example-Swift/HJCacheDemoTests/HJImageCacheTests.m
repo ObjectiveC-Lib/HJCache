@@ -63,7 +63,7 @@
     if (gate) {
         self.gate = nil; // only the first encode waits
         dispatch_semaphore_signal(self.encoding);
-        dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(gate, HJTestGateDeadline());
     }
     return [super CGImage];
 }
@@ -126,7 +126,7 @@ static CGFloat HJTestScreenScale(void) {
 - (void)storeImage:(UIImage *)image imageData:(NSData *)imageData key:(NSString *)key type:(HJCachesType)type in:(HJImageCache *)cache {
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setImage:image imageData:imageData forKey:key withType:type withBlock:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 }
 
 /// Encodes an image through ImageIO. `exifOrientation` 0 means "do not write the tag".
@@ -229,7 +229,7 @@ static CGFloat HJTestScreenScale(void) {
         [loaded fulfill];
     }];
     
-    [self waitForExpectations:@[loaded] timeout:5];
+    [self waitForExpectations:@[loaded] timeout:kHJTestHangTimeout];
 }
 
 #pragma mark - Encoding
@@ -506,14 +506,96 @@ static CGFloat HJTestScreenScale(void) {
 - (void)testDataThatIsNotAnImageIsKeptAsExtendedData {
     HJImageCache *cache = [self cacheNamed:@"i"];
     NSData *notAnImage = [@"metadata, not pixels" dataUsingEncoding:NSUTF8StringEncoding];
-    NSData *truncated = [[self dataOfType:@"public.jpeg" image:[self noiseImageWithSize:CGSizeMake(100, 100)] exifOrientation:0] subdataWithRange:NSMakeRange(0, 200)];
+    NSData *another = [self dataOfType:@"public.jpeg" image:[self noiseImageWithSize:CGSizeMake(100, 100)] exifOrientation:0];
     [self storeImage:[self imageWithSize:CGSizeMake(12, 12) opaque:YES] imageData:notAnImage key:@"a" type:HJCachesTypeDisk in:cache];
-    [self storeImage:[self imageWithSize:CGSizeMake(12, 12) opaque:YES] imageData:truncated key:@"b" type:HJCachesTypeDisk in:cache];
+    [self storeImage:[self imageWithSize:CGSizeMake(12, 12) opaque:YES] imageData:another key:@"b" type:HJCachesTypeDisk in:cache];
     
     XCTAssertEqualObjects([cache getImageDataForKey:@"a"], notAnImage);
-    XCTAssertEqualObjects([cache getImageDataForKey:@"b"], truncated);
+    XCTAssertEqualObjects([cache getImageDataForKey:@"b"], another, @"an image of another size");
     XCTAssertEqual(CGImageGetWidth([cache getImageForKey:@"a" withType:HJCachesTypeDisk].CGImage), (size_t)12, @"the image, encoded");
     XCTAssertEqual(CGImageGetWidth([cache getImageForKey:@"b" withType:HJCachesTypeDisk].CGImage), (size_t)12);
+}
+
+/// Whether `data`, given with `image`, became the value itself. It can be read back in any case.
+- (BOOL)storesData:(NSData *)data asTheValueOf:(UIImage *)image {
+    HJImageCache *cache = [self cacheNamed:NSUUID.UUID.UUIDString];
+    [self storeImage:image imageData:data key:@"k" type:HJCachesTypeDisk in:cache];
+    XCTAssertEqualObjects([cache getImageDataForKey:@"k"], data);
+    UIImage *read = [cache getImageForKey:@"k" withType:HJCachesTypeDisk];
+    XCTAssertEqual(CGImageGetWidth(read.CGImage), CGImageGetWidth(image.CGImage));
+    return [(NSData *)[cache.diskCache objectForKey:@"k"] isEqualToData:data];
+}
+
+- (NSData *)imageDataOfType:(NSString *)uti images:(NSArray<UIImage *> *)images properties:(NSDictionary *)properties {
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, (__bridge CFStringRef)uti, images.count, NULL);
+    if (!destination) return nil;
+    for (UIImage *image in images) CGImageDestinationAddImage(destination, image.CGImage, (__bridge CFDictionaryRef)properties);
+    BOOL ok = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    return ok ? data : nil;
+}
+
+/// name -> whole data of an image of 200x200
+- (NSDictionary<NSString *, NSData *> *)wholeImageData:(UIImage *)image {
+    NSMutableDictionary *whole = [NSMutableDictionary new];
+    whole[@"jpeg"] = [self imageDataOfType:@"public.jpeg" images:@[image] properties:nil];
+    whole[@"progressive jpeg"] = [self imageDataOfType:@"public.jpeg" images:@[image] properties:
+        @{(__bridge NSString *)kCGImagePropertyJFIFDictionary: @{(__bridge NSString *)kCGImagePropertyJFIFIsProgressive: @YES}}];
+    whole[@"jpeg with a thumbnail"] = [self imageDataOfType:@"public.jpeg" images:@[image] properties:
+        @{(__bridge NSString *)kCGImageDestinationEmbedThumbnail: @YES}];
+    whole[@"png"] = [self imageDataOfType:@"public.png" images:@[image] properties:nil];
+    whole[@"apng"] = [self imageDataOfType:@"public.png" images:@[image, [self noiseImageWithSize:image.size]] properties:
+        @{(__bridge NSString *)kCGImagePropertyPNGDictionary: @{(__bridge NSString *)kCGImagePropertyAPNGDelayTime: @0.1}}];
+    whole[@"gif"] = [self imageDataOfType:@"com.compuserve.gif" images:@[image] properties:nil];
+    whole[@"animated gif"] = [self imageDataOfType:@"com.compuserve.gif" images:@[image, [self imageWithSize:image.size opaque:NO], image] properties:nil];
+    whole[@"heic"] = [self imageDataOfType:@"public.heic" images:@[image] properties:nil]; // nil: no encoder here
+    XCTAssertGreaterThanOrEqual(whole.count, 7u);
+    return whole;
+}
+
+/// ImageIO decodes truncated data at the full size, with the missing part grey: it must not be stored instead of the image.
+- (void)testTruncatedImageDataIsNotStoredAsTheValue {
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(200, 200)];
+    [[self wholeImageData:image] enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSData *data, BOOL *stop) {
+        for (NSNumber *part in @[@0.3, @0.6, @0.95]) {
+            NSData *cut = [data subdataWithRange:NSMakeRange(0, (NSUInteger)(data.length * part.doubleValue))];
+            XCTAssertFalse([self storesData:cut asTheValueOf:image], @"%@ cut at %@", name, part);
+        }
+        // a GIF without its trailer is whole, see HJGIFIsTruncated
+        NSUInteger missing = [name containsString:@"gif"] ? 2 : [name containsString:@"png"] ? 13 : 1;
+        NSData *cut = [data subdataWithRange:NSMakeRange(0, data.length - missing)];
+        XCTAssertFalse([self storesData:cut asTheValueOf:image], @"%@ without its end", name);
+    }];
+    // a 1x1 WebP (there is no encoder for it)
+    NSData *webp = [[NSData alloc] initWithBase64EncodedString:@"UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA" options:0];
+    XCTAssertFalse([self storesData:[webp subdataWithRange:NSMakeRange(0, webp.length - 4)] asTheValueOf:[self noiseImageWithSize:CGSizeMake(1, 1)]]);
+}
+
+- (void)testWholeImageDataIsStoredAsTheValue {
+    UIImage *image = [self noiseImageWithSize:CGSizeMake(200, 200)];
+    NSDictionary<NSString *, NSData *> *all = [self wholeImageData:image];
+    [all enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSData *data, BOOL *stop) {
+        XCTAssertTrue([self storesData:data asTheValueOf:image], @"%@", name);
+        // more after the end: padding, or something else
+        for (NSData *more in @[[NSMutableData dataWithLength:100], [self dataOfLength:5000 seed:3]]) {
+            NSMutableData *longer = [data mutableCopy];
+            [longer appendData:more];
+            XCTAssertTrue([self storesData:longer asTheValueOf:image], @"%@ and %lu bytes", name, (unsigned long)more.length);
+        }
+    }];
+    // two pictures in one JPEG file (as an iPhone writes a gain map): the first one is what is decoded
+    NSMutableData *two = [all[@"jpeg"] mutableCopy];
+    [two appendData:[all[@"jpeg"] subdataWithRange:NSMakeRange(0, all[@"jpeg"].length / 2)]];
+    XCTAssertTrue([self storesData:two asTheValueOf:image]);
+    // a GIF without its trailer
+    NSData *gif = all[@"animated gif"];
+    XCTAssertTrue([self storesData:[gif subdataWithRange:NSMakeRange(0, gif.length - 1)] asTheValueOf:image]);
+    NSData *webp = [[NSData alloc] initWithBase64EncodedString:@"UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA" options:0];
+    XCTAssertTrue([self storesData:webp asTheValueOf:[self noiseImageWithSize:CGSizeMake(1, 1)]]);
+    // not checked: as before
+    NSData *tiff = [self imageDataOfType:@"public.tiff" images:@[image] properties:nil];
+    XCTAssertTrue([self storesData:tiff asTheValueOf:image]);
 }
 
 - (void)testAWriteWithoutImageDataReplacesTheOriginal {
@@ -537,7 +619,7 @@ static CGFloat HJTestScreenScale(void) {
     
     [cache setImage:slow imageData:nil forKey:@"k" withType:HJCachesTypeDisk withBlock:^{ [first fulfill]; }];
     [cache setImage:fast imageData:nil forKey:@"k" withType:HJCachesTypeDisk withBlock:^{ [second fulfill]; }];
-    [self waitForExpectations:@[first, second] timeout:20];
+    [self waitForExpectations:@[first, second] timeout:kHJTestHangTimeout];
     
     UIImage *stored = [cache getImageForKey:@"k" withType:HJCachesTypeDisk];
     XCTAssertEqual(CGImageGetWidth(stored.CGImage), (size_t)7, @"the write asked for last must win");
@@ -558,16 +640,16 @@ static CGFloat HJTestScreenScale(void) {
     dispatch_semaphore_t gate = earlier.gate;
     XCTestExpectation *stored = [self expectationWithDescription:@"earlier"], *failed = [self expectationWithDescription:@"later"];
     [cache setImage:earlier imageData:nil forKey:@"k" withType:HJCachesTypeDisk completion:^(BOOL ok) { XCTAssertTrue(ok); [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(earlier.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0L);
+    XCTAssertEqual(dispatch_semaphore_wait(earlier.encoding, HJTestHangDeadline()), 0L);
 
     [self setTempDirectoriesUnder:[self pathNamed:@"i"] writable:NO];
     [cache setImage:[self noiseImageWithSize:CGSizeMake(201, 201)] imageData:nil forKey:@"k" withType:HJCachesTypeDisk
          completion:^(BOOL ok) { XCTAssertFalse(ok); [failed fulfill]; }];
-    [self waitForExpectations:@[failed] timeout:5];
+    [self waitForExpectations:@[failed] timeout:kHJTestHangTimeout];
     [self setTempDirectoriesUnder:[self pathNamed:@"i"] writable:YES];
 
     dispatch_semaphore_signal(gate);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual(CGImageGetWidth([cache getImageForKey:@"k" withType:HJCachesTypeDisk].CGImage), (size_t)200);
 }
 
@@ -585,12 +667,12 @@ static CGFloat HJTestScreenScale(void) {
     dispatch_semaphore_t gate = earlier.gate;
     XCTestExpectation *stored = [self expectationWithDescription:@"earlier"];
     [cache setImage:earlier imageData:nil forKey:@"k" withType:HJCachesTypeDisk completion:^(BOOL ok) { XCTAssertTrue(ok); [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(earlier.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0L);
+    XCTAssertEqual(dispatch_semaphore_wait(earlier.encoding, HJTestHangDeadline()), 0L);
     XCTAssertFalse([self storeResultOf:^(void (^c)(BOOL)) {
         [cache setImage:unencodable imageData:nil forKey:@"k" withType:HJCachesTypeDisk completion:c];
     }]);
     dispatch_semaphore_signal(gate);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual(CGImageGetWidth([cache getImageForKey:@"k" withType:HJCachesTypeDisk].CGImage), (size_t)20);
 }
 
@@ -602,12 +684,12 @@ static CGFloat HJTestScreenScale(void) {
         dispatch_semaphore_t gate = earlier.gate;
         XCTestExpectation *ended = [self expectationWithDescription:@"earlier"];
         [cache setImage:earlier imageData:nil forKey:@"k" withType:HJCachesTypeDisk completion:^(BOOL ok) { XCTAssertTrue(ok); [ended fulfill]; }];
-        XCTAssertEqual(dispatch_semaphore_wait(earlier.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0L);
+        XCTAssertEqual(dispatch_semaphore_wait(earlier.encoding, HJTestHangDeadline()), 0L);
         [cache removeImageForKey:@"k"];
         [self storeImage:[self imageWithSize:CGSizeMake(9, 9) opaque:YES] imageData:nil key:@"k" type:HJCachesTypeDisk in:cache];
         if (thenRemove.boolValue) [cache removeImageForKey:@"k"];
         dispatch_semaphore_signal(gate);
-        [self waitForExpectations:@[ended] timeout:5];
+        [self waitForExpectations:@[ended] timeout:kHJTestHangTimeout];
         XCTAssertEqual(CGImageGetWidth([cache getImageForKey:@"k" withType:HJCachesTypeDisk].CGImage), (size_t)(thenRemove.boolValue ? 0 : 9));
     }
 }
@@ -619,7 +701,7 @@ static CGFloat HJTestScreenScale(void) {
     
     [cache setImage:slow imageData:nil forKey:@"k" withType:HJCachesTypeAll withBlock:^{ [written fulfill]; }];
     [cache removeImageForKey:@"k"];
-    [self waitForExpectations:@[written] timeout:20];
+    [self waitForExpectations:@[written] timeout:kHJTestHangTimeout];
     
     XCTAssertFalse([cache containsImageForKey:@"k" withType:HJCachesTypeDisk], @"the removal came last");
     XCTAssertFalse([cache containsImageForKey:@"k"]);
@@ -632,7 +714,7 @@ static CGFloat HJTestScreenScale(void) {
     
     [cache setImage:slow imageData:nil forKey:@"k" withType:HJCachesTypeDisk withBlock:^{ [written fulfill]; }];
     [cache removeAllImages];
-    [self waitForExpectations:@[written] timeout:20];
+    [self waitForExpectations:@[written] timeout:kHJTestHangTimeout];
     
     XCTAssertFalse([cache containsImageForKey:@"k" withType:HJCachesTypeDisk]);
 }
@@ -658,7 +740,7 @@ static CGFloat HJTestScreenScale(void) {
     dispatch_group_enter(group);
     [cache setImage:small imageData:nil forKey:@"k" withType:HJCachesTypeDisk withBlock:^{ dispatch_group_leave(group); }];
     [cache removeImageForKey:@"k" withType:HJCachesTypeDisk];
-    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)), 0L);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0L);
     XCTAssertFalse([cache containsImageForKey:@"k" withType:HJCachesTypeDisk]);
 }
 
@@ -736,7 +818,7 @@ static CGFloat HJTestScreenScale(void) {
     [[self dataOfLength:64 * 1024 seed:3] writeToFile:source atomically:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"video"];
     [videos setVideoWithPath:source videoData:nil forKey:@"vid" withType:HJCachesTypeDisk withBlock:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     XCTAssertEqualObjects([images getPathForKey:@"img"].lastPathComponent, @"img.jpg");
     XCTAssertEqualObjects([videos getPathForKey:@"vid"].lastPathComponent, @"vid.mp4");
@@ -755,10 +837,10 @@ static CGFloat HJTestScreenScale(void) {
         [cache getImageForKey:key withType:HJCachesTypeAll];
         [got fulfill];
     });
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     write();
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[got] timeout:5];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
 }
 
 - (HJGatedImageCache *)gatedCacheWithOldImageForKey:(NSString *)key {
@@ -823,7 +905,7 @@ static CGFloat HJTestScreenScale(void) {
             [got fulfill];
         }];
     }
-    [self waitForExpectations:@[got] timeout:30];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
     NSInteger cap = MAX(2, (NSInteger)NSProcessInfo.processInfo.activeProcessorCount);
     XCTAssertLessThanOrEqual(cache.maxConcurrentDecodes, cap, @"one decode per core at most");
 }
@@ -838,16 +920,16 @@ static CGFloat HJTestScreenScale(void) {
     for (int i = 0; i < n; i++) {
         [cache setImage:[self imageWithSize:CGSizeMake(8, 8) opaque:YES] imageData:nil forKey:@(i).stringValue
                withType:HJCachesTypeDisk withBlock:^{
-            if (i == 0) dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+            if (i == 0) dispatch_semaphore_wait(release, HJTestGateDeadline());
             [stored fulfill];
         }];
     }
     XCTAssertTrue([self waitUntil:^BOOL{
         for (int i = 1; i < n; i++) if (![cache containsImageForKey:@(i).stringValue withType:HJCachesTypeDisk]) return NO;
         return YES;
-    } timeout:10], @"a waiting completion block must not stop the other writes");
+    } timeout:kHJTestHangTimeout], @"a waiting completion block must not stop the other writes");
     dispatch_semaphore_signal(release);
-    [self waitForExpectations:@[stored] timeout:10];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 }
 
 #pragma mark - Concurrent gets of one key
@@ -864,10 +946,10 @@ static CGFloat HJTestScreenScale(void) {
         [got fulfill];
     };
     [cache getImageForKey:@"k" withType:HJCachesTypeAll withBlock:check];
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     for (int i = 1; i < n; i++) [cache getImageForKey:@"k" withType:HJCachesTypeAll withBlock:check];
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[got] timeout:5];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
     XCTAssertEqual(cache.decodes, 1, @"the gets asked while one was reading share its result");
 }
 
@@ -877,7 +959,7 @@ static CGFloat HJTestScreenScale(void) {
     XCTestExpectation *first = [self expectationWithDescription:@"first"];
     XCTestExpectation *second = [self expectationWithDescription:@"second"];
     [cache getImageForKey:@"k" withType:HJCachesTypeDisk withBlock:^(UIImage *image, HJCachesType type) { [first fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     [self storeImage:[self imageWithSize:CGSizeMake(9, 9) opaque:YES] imageData:nil key:@"k" type:HJCachesTypeDisk in:cache];
     __block UIImage *later = nil;
     [cache getImageForKey:@"k" withType:HJCachesTypeDisk withBlock:^(UIImage *image, HJCachesType type) {
@@ -885,7 +967,7 @@ static CGFloat HJTestScreenScale(void) {
         [second fulfill];
     }];
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[first, second] timeout:5];
+    [self waitForExpectations:@[first, second] timeout:kHJTestHangTimeout];
     XCTAssertEqual(CGImageGetWidth(later.CGImage), (size_t)9, @"asked after the write: it must see it");
 }
 
@@ -897,7 +979,7 @@ static CGFloat HJTestScreenScale(void) {
     XCTestExpectation *got = [self expectationWithDescription:@"got"];
     got.expectedFulfillmentCount = 3;
     [cache getImageForKey:@"k" withType:HJCachesTypeAll withBlock:^(UIImage *image, HJCachesType type) { [got fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     [cache getImageForKey:@"k" withType:HJCachesTypeMemory withBlock:^(UIImage *image, HJCachesType type) {
         XCTAssertNil(image, @"memory only: not the disk read's result");
         [got fulfill];
@@ -907,7 +989,7 @@ static CGFloat HJTestScreenScale(void) {
         [got fulfill];
     }];
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[got] timeout:5];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
 }
 
 - (void)testMemoryCacheHasACostLimitByDefault {
@@ -1068,7 +1150,7 @@ static CGFloat HJTestScreenScale(void) {
     XCTAssertFalse(cache.detectsOpaqueImages);
     cache.detectsOpaqueImages = YES;
     [cache setImage:[self rendererImageOfSize:CGSizeMake(50, 40) translucentPixel:NO] forKey:@"k"];
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache dataForKey:@"k" type:HJResourceTypeImage] != nil; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache dataForKey:@"k" type:HJResourceTypeImage] != nil; } timeout:kHJTestHangTimeout]);
     const uint8_t jpeg[] = {0xFF, 0xD8, 0xFF};
     XCTAssertTrue([self data:[cache dataForKey:@"k" type:HJResourceTypeImage] startsWith:jpeg length:sizeof(jpeg)]);
 }
@@ -1081,7 +1163,7 @@ static CGFloat HJTestScreenScale(void) {
     __block BOOL result = NO;
     __block int calls = 0;
     write(^(BOOL stored) { result = stored; calls++; [done fulfill]; });
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqual(calls, 1);
     return result;
 }
@@ -1109,7 +1191,7 @@ static CGFloat HJTestScreenScale(void) {
     }], @"memory alone");
     XCTestExpectation *legacy = [self expectationWithDescription:@"withBlock is called for a nil image too"];
     [cache setImage:nil imageData:nil forKey:@"n" withType:HJCachesTypeAll withBlock:^{ [legacy fulfill]; }];
-    [self waitForExpectations:@[legacy] timeout:5];
+    [self waitForExpectations:@[legacy] timeout:kHJTestHangTimeout];
 
     [self setTempDirectoriesUnder:path writable:NO];
     XCTAssertFalse([self storeResultOf:^(void (^c)(BOOL)) {
@@ -1126,7 +1208,7 @@ static CGFloat HJTestScreenScale(void) {
     [cache setImage:[self noiseImageWithSize:CGSizeMake(300, 300)] imageData:nil forKey:@"k" withType:HJCachesTypeDisk
          completion:^(BOOL stored) { result = stored; [done fulfill]; }];
     [cache removeImageForKey:@"k"]; // takes the turn while the image is encoding
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertTrue(result);
     XCTAssertFalse([cache containsImageForKey:@"k" withType:HJCachesTypeDisk]);
 }
@@ -1161,15 +1243,15 @@ static CGFloat HJTestScreenScale(void) {
         }];
     }];
     @autoreleasepool { change(cache); } // the image may be autoreleased on its way out of memory
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTestExpectation *drained = [self expectationWithDescription:@"writes done"]; // the write of `change` too
     [cache setImage:later imageData:nil forKey:@"last" withType:HJCachesTypeDisk completion:^(BOOL ok) { [drained fulfill]; }];
-    [self waitForExpectations:@[drained] timeout:5];
+    [self waitForExpectations:@[drained] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache.memoryCache objectForKey:key], later);
     BOOL onDisk = [self waitUntil:^BOOL{
         UIImage *stored = [cache getImageForKey:key withType:HJCachesTypeDisk];
         return CGImageGetWidth(stored.CGImage) == CGImageGetWidth(later.CGImage);
-    } timeout:2];
+    } timeout:kHJTestHangTimeout];
     XCTAssertTrue(onDisk);
 }
 
@@ -1204,13 +1286,13 @@ static CGFloat HJTestScreenScale(void) {
         [cache removeAllImages];
         [cleared fulfill];
     });
-    XCTAssertEqual(dispatch_semaphore_wait(clearing, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(clearing, HJTestHangDeadline()), 0);
     [cache setImage:image imageData:nil forKey:@"k" withType:HJCachesTypeAll completion:^(BOOL ok) {
         XCTAssertTrue(ok);
         [stored fulfill];
     }];
     dispatch_semaphore_signal(submitted);
-    [self waitForExpectations:@[cleared, stored] timeout:5];
+    [self waitForExpectations:@[cleared, stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual([memory objectForKey:@"k"], image);
     XCTAssertTrue([cache.diskCache containsObjectForKey:@"k"]);
 }
@@ -1226,20 +1308,20 @@ static CGFloat HJTestScreenScale(void) {
     dispatch_async(queue, ^{
         [order endWrite:[order beginWriteForKey:@"slow"] change:^BOOL{ // a disk write in flight
             dispatch_semaphore_signal(writing);
-            dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(go, HJTestGateDeadline());
             return YES;
         }];
     });
-    XCTAssertEqual(dispatch_semaphore_wait(writing, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(writing, HJTestHangDeadline()), 0);
     dispatch_async(queue, ^{ [cache removeAllImages]; [cleared fulfill]; });
     usleep(100 * 1000); // the clear waits by now
     dispatch_async(queue, ^{
         [cache setImage:image imageData:nil forKey:@"k" withType:HJCachesTypeMemory withBlock:nil];
         dispatch_semaphore_signal(set);
     });
-    XCTAssertEqual(dispatch_semaphore_wait(set, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(set, HJTestHangDeadline()), 0);
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[cleared] timeout:5];
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
 }
 
 - (void)testRemovingAllImagesKeepsAWriteFromADealloc {
@@ -1270,7 +1352,7 @@ static CGFloat HJTestScreenScale(void) {
                 [cache setImage:image imageData:nil forKey:key withType:HJCachesTypeAll completion:^(BOOL ok) { dispatch_group_leave(group); }];
             });
         }
-        XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
         UIImage *memory = [cache.memoryCache objectForKey:key], *disk = [cache getImageForKey:key withType:HJCachesTypeDisk];
         XCTAssertEqual(CGImageGetWidth(memory.CGImage), CGImageGetWidth(disk.CGImage), @"round %d", round);
     }
@@ -1286,10 +1368,10 @@ static CGFloat HJTestScreenScale(void) {
     NSMutableData *data = [expected mutableCopy];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setImage:image imageData:data forKey:@"k" withType:HJCachesTypeDisk completion:^(BOOL ok) { [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, HJTestHangDeadline()), 0);
     [data resetBytesInRange:NSMakeRange(0, data.length)];
     dispatch_semaphore_signal(gate);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache getImageDataForKey:@"k"], expected);
 }
 
@@ -1326,7 +1408,7 @@ static CGFloat HJTestScreenScale(void) {
                 [stored fulfill];
             }];
         }
-        [self waitForExpectations:@[stored] timeout:5];
+        [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
         XCTAssertTrue([[self cacheNamed:name] containsImageForKey:@"k" withType:HJCachesTypeDisk]);
     }
 }
@@ -1341,7 +1423,7 @@ static CGFloat HJTestScreenScale(void) {
         XCTAssertTrue(stored);
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:8];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertNotNil([cache getImageForKey:key withType:HJCachesTypeDisk]);
 }
 
@@ -1369,7 +1451,7 @@ static CGFloat HJTestScreenScale(void) {
         XCTAssertTrue(stored);
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:8];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertNotNil([images getImageForKey:key withType:HJCachesTypeDisk]);
     XCTAssertEqualObjects([NSData dataWithContentsOfFile:[videos getPathForKey:key]], data);
     XCTAssertEqualObjects([videos getPathForKey:key].pathExtension, @"mp4");
@@ -1390,7 +1472,7 @@ static CGFloat HJTestScreenScale(void) {
         [stored fulfill];
     }];
     XCTAssertEqual([cache getImageForKey:@"k"], small);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache getImageForKey:@"k"], small, @"still the one in memory");
     XCTAssertTrue([other saveItemWithKey:@"k" value:data]);
     XCTAssertFalse([cache containsImageForKey:@"k" withType:HJCachesTypeMemory]);
@@ -1409,13 +1491,13 @@ static CGFloat HJTestScreenScale(void) {
     void (^count)(BOOL) = ^(BOOL stored) { XCTAssertTrue(stored); dispatch_async(dispatch_get_main_queue(), ^{ done++; }); };
     [cache setImage:sized(10) imageData:nil forKey:@"k" withType:HJCachesTypeAll completion:count];
     [cache setImage:sized(20) imageData:nil forKey:@"k" withType:HJCachesTypeDisk completion:count];
-    XCTAssertTrue([self waitUntil:^BOOL { return done == 2; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return done == 2; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual(width(HJCachesTypeMemory), 0);
     XCTAssertEqual(width(HJCachesTypeAll), 20);
     // one put in memory after the call is newer
     [cache setImage:sized(30) imageData:nil forKey:@"k" withType:HJCachesTypeDisk completion:count];
     [cache setImage:sized(40) imageData:nil forKey:@"k" withType:HJCachesTypeMemory completion:count];
-    XCTAssertTrue([self waitUntil:^BOOL { return done == 4; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return done == 4; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual(width(HJCachesTypeAll), 40);
     XCTAssertEqual(width(HJCachesTypeDisk), 30);
     // a write that fails changes nothing
@@ -1423,8 +1505,43 @@ static CGFloat HJTestScreenScale(void) {
         XCTAssertFalse(stored);
         dispatch_async(dispatch_get_main_queue(), ^{ done++; });
     }];
-    XCTAssertTrue([self waitUntil:^BOOL { return done == 5; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return done == 5; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual(width(HJCachesTypeAll), 40);
+}
+
+- (void)testGetImageDataForNilKeyInvokesCallbackOnMainQueue {
+    HJImageCache *cache = [self cacheNamed:@"nil_img_data"];
+    XCTestExpectation *called = [self expectationWithDescription:@"callback called for nil key"];
+    __block int calls = 0;
+    __block NSData *received = [NSData dataWithBytes:"x" length:1];
+    __block BOOL onMain = NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnonnull"
+    [cache getImageDataForKey:nil withBlock:^(NSData *imageData) {
+        calls++;
+        received = imageData;
+        onMain = [NSThread isMainThread];
+        [called fulfill];
+    }];
+#pragma clang diagnostic pop
+    [self waitForExpectations:@[called] timeout:kHJTestHangTimeout];
+    XCTAssertEqual(calls, 1);
+    XCTAssertNil(received);
+    XCTAssertTrue(onMain);
+}
+
+- (void)testSetImageWithEmptyTypeReportsStoredNO {
+    HJImageCache *cache = [self cacheNamed:@"empty_type"];
+    UIImage *image = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
+    XCTestExpectation *done = [self expectationWithDescription:@"completion"];
+    __block BOOL storedResult = YES;
+    [cache setImage:image imageData:nil forKey:@"k" withType:(HJCachesType)0 completion:^(BOOL stored) {
+        storedResult = stored;
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
+    XCTAssertFalse(storedResult, @"C-L8: type with neither Memory nor Disk must report stored = NO");
+    XCTAssertFalse([cache containsImageForKey:@"k" withType:HJCachesTypeAll]);
 }
 
 @end

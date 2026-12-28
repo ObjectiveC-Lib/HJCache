@@ -10,6 +10,28 @@
 #import <unistd.h>
 #import <sys/stat.h>
 
+@interface HJDiskCacheTrimSpyProxy : NSProxy
+@property (nonatomic, strong) id target;
+@property (nonatomic) NSInteger removeEarlierCalls;
+- (instancetype)initWithTarget:(id)target;
+@end
+
+@implementation HJDiskCacheTrimSpyProxy
+- (instancetype)initWithTarget:(id)target {
+    _target = target;
+    return self;
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    return [_target methodSignatureForSelector:sel];
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    if (invocation.selector == @selector(removeItemsEarlierThanTime:)) {
+        _removeEarlierCalls++;
+    }
+    [invocation invokeWithTarget:_target];
+}
+@end
+
 /// Archives fine, cannot be unarchived; the unarchiving waits for `gBrokenGo` when `gBrokenReading` is set.
 static dispatch_semaphore_t gBrokenReading, gBrokenGo;
 @interface HJSlowBrokenObject : NSObject <NSCoding>
@@ -21,27 +43,50 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     if (gBrokenReading) {
         dispatch_semaphore_signal(gBrokenReading);
         gBrokenReading = nil;
-        dispatch_semaphore_wait(gBrokenGo, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(gBrokenGo, HJTestGateDeadline());
     }
     return nil;
+}
+@end
+
+@interface HJTestHolder : NSObject <NSCoding>
+@property (nonatomic, strong) id child;
+@end
+@implementation HJTestHolder
+- (void)encodeWithCoder:(NSCoder *)coder { [coder encodeObject:self.child forKey:@"child"]; }
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    self = [super init];
+    _child = [coder decodeObjectForKey:@"child"];
+    return self;
 }
 @end
 
 /// Counts the rounds of the auto trim.
 @interface HJCountingTrimDiskCache : HJDiskCache
 @property (readonly) NSInteger trims;
+@property (readonly) qos_class_t lowestQOS; ///< of the rounds so far
 @end
 @interface HJDiskCache (AutoTrim)
 - (void)_trimInBackground;
 @end
 @implementation HJCountingTrimDiskCache {
     atomic_long _trims;
+    atomic_uint _lowestQOS; // 0: no round yet
 }
+- (qos_class_t)lowestQOS { return atomic_load(&_lowestQOS); }
 - (NSInteger)trims { return atomic_load(&_trims); }
 - (void)_trimInBackground {
+    unsigned lowest = atomic_load(&_lowestQOS);
+    if (lowest == 0 || qos_class_self() < lowest) atomic_store(&_lowestQOS, qos_class_self()); // one round at a time
     atomic_fetch_add(&_trims, 1);
     [super _trimInBackground];
 }
+@end
+
+@interface HJKVStorage (HJTestDatabase)
+- (void)_lock;
+- (void)_unlock;
+- (BOOL)_dbExecute:(NSString *)sql;
 @end
 
 @interface HJDiskCacheTests : HJCacheTestCase
@@ -313,11 +358,11 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
             XCTAssertNil([cache objectForKey:@"k"]);
             [read fulfill];
         });
-        XCTAssertEqual(dispatch_semaphore_wait(gBrokenReading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0L);
+        XCTAssertEqual(dispatch_semaphore_wait(gBrokenReading, HJTestHangDeadline()), 0L);
         NSData *newer = [self dataOfLength:length.unsignedIntegerValue seed:2];
         [cache setObject:newer forKey:@"k"];
         dispatch_semaphore_signal(gBrokenGo);
-        [self waitForExpectations:@[read] timeout:5];
+        [self waitForExpectations:@[read] timeout:kHJTestHangTimeout];
         XCTAssertEqualObjects([cache objectForKey:@"k"], newer, @"%@", length);
     }
 }
@@ -335,6 +380,78 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         XCTAssertNil([cache objectForKey:@"k"]);
         XCTAssertFalse([cache containsObjectForKey:@"k"], @"%@", length);
         XCTAssertEqual(cache.totalCount, 0);
+    }
+}
+
+/// An archive in which NSDateComponents has the name of a class that this process does not have.
+- (NSData *)archiveOfObjectWithMissingClass:(id)object {
+    NSKeyedArchiver *archiver = [[NSKeyedArchiver alloc] initRequiringSecureCoding:NO];
+    [archiver setClassName:@"HJTestAppOnlyModel" forClass:NSDateComponents.class];
+    [archiver encodeObject:object forKey:NSKeyedArchiveRootObjectKey];
+    [archiver finishEncoding];
+    return archiver.encodedData;
+}
+
+/// The extension reads what the app stored: the entry is a miss there, and stays for the app. At any depth.
+- (void)testAnEntryWithAMissingClassIsKept {
+    NSDateComponents *model = [NSDateComponents new];
+    model.day = 5;
+    HJTestHolder *holder = [HJTestHolder new];
+    holder.child = @[model];
+    NSDictionary<NSString *, id> *objects = @{@"itself": model, @"array": @[@"x", model], @"dictionary": @{@"m": @{@"n": @[model]}},
+                                              @"set": [NSSet setWithObject:model], @"object": holder};
+    for (NSNumber *threshold in @[@20480, @0]) { // inline, files
+        HJDiskCache *cache = [[HJDiskCache alloc] initWithPath:[self pathNamed:threshold.stringValue] inlineThreshold:threshold.unsignedIntegerValue];
+        cache.errorLogsEnabled = NO;
+        [objects enumerateKeysAndObjectsUsingBlock:^(NSString *name, id object, BOOL *stop) {
+            NSData *archive = [self archiveOfObjectWithMissingClass:object];
+            cache.customArchiveBlock = ^(id ignored) { return archive; };
+            XCTAssertTrue([cache storeObject:@"x" forKey:name]);
+            cache.customArchiveBlock = nil;
+            XCTAssertNil([cache objectForKey:name], @"%@", name);
+            XCTAssertTrue([cache containsObjectForKey:name], @"%@", name);
+            // a process that has the class
+            [NSKeyedUnarchiver setClass:NSDateComponents.class forClassName:@"HJTestAppOnlyModel"];
+            id read = [cache objectForKey:name];
+            [NSKeyedUnarchiver setClass:Nil forClassName:@"HJTestAppOnlyModel"];
+            if ([name isEqualToString:@"object"]) XCTAssertEqualObjects(((HJTestHolder *)read).child, holder.child);
+            else XCTAssertEqualObjects(read, object);
+        }];
+        XCTAssertEqual(cache.totalCount, (NSInteger)objects.count);
+    }
+}
+
+/// Damaged data is still removed.
+- (void)testDamagedDataIsStillEvicted {
+    HJDiskCache *cache = [self cacheNamed:@"d"];
+    cache.errorLogsEnabled = NO;
+    NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:@[@"a", @"b"] requiringSecureCoding:NO error:NULL];
+    for (NSData *damaged in @[[self dataOfLength:200 seed:1], [archive subdataWithRange:NSMakeRange(0, archive.length / 2)]]) {
+        cache.customArchiveBlock = ^(id ignored) { return damaged; };
+        XCTAssertTrue([cache storeObject:@"x" forKey:@"k"]);
+        cache.customArchiveBlock = nil;
+        XCTAssertNil([cache objectForKey:@"k"]);
+        XCTAssertFalse([cache containsObjectForKey:@"k"]);
+    }
+}
+
+- (void)testRemovingSeveralKeysSkipsThoseThatCannotBeKeys {
+    HJDiskCache *cache = [self cacheNamed:@"d"];
+    unichar half = 0xD83D;
+    NSString *bad = [NSString stringWithCharacters:&half length:1];
+    for (int async = 0; async < 2; async++) {
+        for (NSString *key in @[@"a", @"b", @"c"]) [cache setObject:key forKey:key];
+        NSArray *keys = @[@"a", bad, @"b"];
+        if (async) {
+            XCTestExpectation *removed = [self expectationWithDescription:@"removed"];
+            [cache removeObjectsForKeys:keys withBlock:^{ [removed fulfill]; }];
+            [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
+        } else {
+            [cache removeObjectsForKeys:keys];
+        }
+        XCTAssertFalse([cache containsObjectForKey:@"a"]);
+        XCTAssertFalse([cache containsObjectForKey:@"b"]);
+        XCTAssertEqualObjects([cache objectForKey:@"c"], @"c");
     }
 }
 
@@ -371,7 +488,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         XCTAssertFalse(stored);
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     [self setTempDirOf:path writable:YES];
     XCTAssertEqualObjects([cache objectForKey:@"k"], big, @"the failed write left the old value");
     XCTAssertTrue([cache storeObject:nil forKey:@"k"], @"a removal");
@@ -381,7 +498,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         XCTAssertTrue(stored);
         [ok fulfill];
     }];
-    [self waitForExpectations:@[ok] timeout:5];
+    [self waitForExpectations:@[ok] timeout:kHJTestHangTimeout];
 }
 
 #pragma mark - Storage layout
@@ -479,10 +596,13 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
 - (void)testTrimToAge {
     HJDiskCache *cache = [self cacheNamed:@"d"];
     [cache setObject:@"old" forKey:@"old"];
-    [NSThread sleepForTimeInterval:2.2];
+    HJKVStorage *kv = [cache valueForKey:@"_kv"];
+    [kv _lock];
+    XCTAssertTrue([kv _dbExecute:@"update manifest set last_access_time = last_access_time - 2000;"]);
+    [kv _unlock];
     [cache setObject:@"new" forKey:@"new"];
     
-    [cache trimToAge:1];
+    [cache trimToAge:1000];
     
     XCTAssertFalse([cache containsObjectForKey:@"old"]);
     XCTAssertTrue([cache containsObjectForKey:@"new"]);
@@ -521,12 +641,12 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
             [count fulfill];
         }];
     }];
-    [self waitForExpectations:@[set, contains, get, count] timeout:5];
+    [self waitForExpectations:@[set, contains, get, count] timeout:kHJTestHangTimeout];
     
     [cache removeObjectForKey:@"k" withBlock:^(NSString *key) {
         [remove fulfill];
     }];
-    [self waitForExpectations:@[remove] timeout:5];
+    [self waitForExpectations:@[remove] timeout:kHJTestHangTimeout];
     XCTAssertFalse([cache containsObjectForKey:@"k"]);
 }
 
@@ -537,12 +657,12 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     }
     XCTestExpectation *trimmed = [self expectationWithDescription:@"trim"];
     [cache trimToCount:3 withBlock:^{ [trimmed fulfill]; }];
-    [self waitForExpectations:@[trimmed] timeout:5];
+    [self waitForExpectations:@[trimmed] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache totalCount], 3);
     
     XCTestExpectation *removed = [self expectationWithDescription:@"removeAll"];
     [cache removeAllObjectsWithBlock:^{ [removed fulfill]; }];
-    [self waitForExpectations:@[removed] timeout:5];
+    [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache totalCount], 0);
 }
 
@@ -562,7 +682,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         [done fulfill];
     }];
     
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqual(lastTotal, 70);
     XCTAssertEqual(lastRemoved, 70);
     XCTAssertEqual([cache totalCount], 0);
@@ -633,19 +753,21 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         [done fulfill];
     }];
     
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects(read, @"value");
 }
 
 - (void)testAsyncReadsRunConcurrently {
     HJDiskCache *cache = [self cacheNamed:@"d"];
     cache.customArchiveBlock = ^(id object) { return (NSData *)object; };
-    __block int inside = 0, maxInside = 0;
-    NSLock *lock = [NSLock new];
+    __block atomic_int entered = 0;
+    __block atomic_bool together = false;
+    dispatch_semaphore_t second = dispatch_semaphore_create(0);
     cache.customUnarchiveBlock = ^id(NSData *data) {
-        [lock lock]; inside++; maxInside = MAX(maxInside, inside); [lock unlock];
-        [NSThread sleepForTimeInterval:0.2];
-        [lock lock]; inside--; [lock unlock];
+        int turn = atomic_fetch_add(&entered, 1);
+        // the first one waits for another to get here too
+        if (turn == 0) atomic_store(&together, dispatch_semaphore_wait(second, HJTestHangDeadline()) == 0);
+        else if (turn == 1) dispatch_semaphore_signal(second);
         return data;
     };
     [cache setObject:[self dataOfLength:16 seed:1] forKey:@"k"];
@@ -659,8 +781,8 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
             [e fulfill];
         }];
     }
-    [self waitForExpectations:expectations timeout:5];
-    XCTAssertGreaterThan(maxInside, 1, @"async reads must not be serialized");
+    [self waitForExpectations:expectations timeout:2 * kHJTestHangTimeout]; // longer than the first one waits
+    XCTAssertTrue(atomic_load(&together), @"async reads must not be serialized");
 }
 
 - (void)testTotalCostIsTheSumOfStoredSizes {
@@ -813,12 +935,12 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
 
 - (void)testWriteOverCostLimitTrimsInBackground {
     HJDiskCache *cache = [self dataCacheNamed:@"cost"];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     cache.costLimit = 10 * 4096;
     for (int i = 0; i < 50; i++) {
         [cache setObject:[self dataOfLength:4096 seed:(uint8_t)i] forKey:[NSString stringWithFormat:@"k%d", i]];
     }
-    // the auto trim runs every 60 s: only the trim dispatched by the writes can do this
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 10 * 4096; } timeout:5],
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 10 * 4096; } timeout:kHJTestHangTimeout],
                   @"totalCost %ld", (long)[cache totalCost]);
     XCTAssertTrue([cache containsObjectForKey:@"k49"], @"the most recent entry stays");
 
@@ -826,26 +948,28 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     for (int i = 50; i < 80; i++) {
         [cache setObject:[self dataOfLength:4096 seed:(uint8_t)i] forKey:[NSString stringWithFormat:@"k%d", i]];
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 10 * 4096; } timeout:5],
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 10 * 4096; } timeout:kHJTestHangTimeout],
                   @"totalCost %ld", (long)[cache totalCost]);
 }
 
 - (void)testWriteOverCountLimitTrimsInBackground {
     HJDiskCache *cache = [self cacheNamed:@"count"];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     cache.countLimit = 5;
     for (int i = 0; i < 40; i++) [cache setObject:@(i) forKey:[NSString stringWithFormat:@"k%d", i]];
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCount] <= 5; } timeout:5],
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCount] <= 5; } timeout:kHJTestHangTimeout],
                   @"totalCount %ld", (long)[cache totalCount]);
 }
 
 - (void)testValueAndFileWritesAlsoTrim {
     HJDiskCache *cache = [self cacheNamed:@"paths"];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     cache.costLimit = 3 * 30000;
     for (int i = 0; i < 10; i++) {
         NSString *key = [NSString stringWithFormat:@"v%d", i];
         XCTAssertTrue([cache _setValue:[self dataOfLength:30000 seed:(uint8_t)i] filename:nil extendedData:nil forKey:key]);
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 3 * 30000; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 3 * 30000; } timeout:kHJTestHangTimeout]);
     for (int i = 0; i < 10; i++) {
         NSString *file = [self pathNamed:[NSString stringWithFormat:@"src-%d", i]];
         [[self dataOfLength:30000 seed:(uint8_t)i] writeToFile:file atomically:NO];
@@ -853,11 +977,12 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         BOOL stored = [cache _setFileAtPath:file moveFile:YES extendedData:nil forKey:key];
         XCTAssertTrue(stored);
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 3 * 30000; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache totalCost] <= 3 * 30000; } timeout:kHJTestHangTimeout]);
 }
 
 - (void)testConcurrentWritesOverLimitEndUnderIt {
     HJDiskCache *cache = [self dataCacheNamed:@"concurrent"];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     cache.costLimit = 64 * 1024;
     dispatch_group_t group = dispatch_group_create();
     for (int t = 0; t < 4; t++) {
@@ -867,11 +992,11 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
             }
         });
     }
-    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
     // ends under the limit, with running totals that still match the entries
     XCTAssertTrue([self waitUntil:^BOOL{
         return [cache totalCost] <= 64 * 1024 && [cache totalCost] == [cache totalCount] * 2048;
-    } timeout:5], @"totalCost %ld, totalCount %ld", (long)[cache totalCost], (long)[cache totalCount]);
+    } timeout:kHJTestHangTimeout], @"totalCost %ld, totalCount %ld", (long)[cache totalCost], (long)[cache totalCount]);
 }
 
 #pragma mark - Batch removal
@@ -905,7 +1030,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         @synchronized (order) { [order addObject:@"set"]; }
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects(order, (@[@"removed", @"set"]));
     XCTAssertFalse([cache containsObjectForKey:@"a"], @"set before the removal: removed");
     XCTAssertEqualObjects([cache objectForKey:@"b"], @"b2", @"set after the removal: kept");
@@ -919,7 +1044,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     XCTestExpectation *done = [self expectationWithDescription:@"done"];
     [cache removeObjectsForKeys:keys withBlock:^{ [done fulfill]; }];
     [keys addObject:@"b"];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertFalse([cache containsObjectForKey:@"a"]);
     XCTAssertTrue([cache containsObjectForKey:@"b"]);
 }
@@ -1040,13 +1165,13 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         XCTAssertTrue([cache storeObject:@"persisted" forKey:@"k"]);
         [cache setObject:@"hold" forKey:@"other" withBlock:^{
             dispatch_semaphore_signal(entered);
-            dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(go, HJTestGateDeadline());
         }];
-        XCTAssertEqual(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_semaphore_wait(entered, HJTestHangDeadline()), 0);
         [cache removeObjectForKey:@"k" withBlock:^(NSString *key) { [done fulfill]; }];
     }
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:6];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertFalse([[self cacheNamed:@"d"] containsObjectForKey:@"k"]);
 }
 
@@ -1054,7 +1179,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     HJDiskCache *cache = [self cacheNamed:@"d"];
     dispatch_semaphore_t go = dispatch_semaphore_create(0);
     [cache setObject:@"hold" forKey:@"other" withBlock:^{
-        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(go, HJTestGateDeadline());
     }];
     XCTestExpectation *done = [self expectationWithDescription:@"stored"];
     NSMutableString *object = [@"value" mutableCopy];
@@ -1069,7 +1194,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     }];
     [HJDiskCache setExtendedData:nil toObject:object];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:6];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     NSData *a = nil, *b = nil;
     XCTAssertEqualObjects([cache objectForKey:@"a" extendedData:&a], object);
     XCTAssertEqualObjects([cache objectForKey:@"b" extendedData:&b], object);
@@ -1097,13 +1222,20 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     for (NSNumber *off in @[@0, @(-1), nan, infinity, huge]) {
         cache.autoTrimInterval = 0.02; // takes effect now, not after the 60 seconds of the default
         NSInteger before = cache.trims;
-        XCTAssertTrue(([self waitUntil:^BOOL { return cache.trims >= before + 3; } timeout:5]), @"%@", off);
+        XCTAssertTrue(([self waitUntil:^BOOL { return cache.trims >= before + 3; } timeout:kHJTestHangTimeout]), @"%@", off);
         cache.autoTrimInterval = off.doubleValue;
-        [NSThread sleepForTimeInterval:0.1]; // one that was running
         before = cache.trims;
-        [NSThread sleepForTimeInterval:0.3];
-        XCTAssertEqual(cache.trims, before, @"%@", off);
+        [NSThread sleepForTimeInterval:0.4];
+        XCTAssertLessThanOrEqual(cache.trims, before + 1, @"%@: only one that was running", off);
     }
+}
+
+/// At a low priority the rounds may not run for a long time while the cores are busy.
+- (void)testTheAutoTrimDoesNotRunAtALowPriority {
+    HJCountingTrimDiskCache *cache = [[HJCountingTrimDiskCache alloc] initWithPath:[self pathNamed:@"qos"]];
+    cache.autoTrimInterval = 0.02;
+    XCTAssertTrue([self waitUntil:^BOOL { return cache.trims >= 2; } timeout:kHJTestHangTimeout]);
+    XCTAssertGreaterThanOrEqual(cache.lowestQOS, QOS_CLASS_DEFAULT);
 }
 
 /// A cache that is open for one process cannot become one for several; the other way round it is the same cache.
@@ -1137,7 +1269,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
 }
 
 - (void)waitUntil:(BOOL (^)(void))condition {
-    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:10];
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:kHJTestHangTimeout];
     while (!condition() && end.timeIntervalSinceNow > 0) [self runMainFor:0.01];
     XCTAssertTrue(condition());
 }
@@ -1282,6 +1414,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
     XCTAssertEqual(calls, 1, @"without a write");
     XCTAssertEqualObjects([cache objectForKey:@"x"], @"x"); // a read looks after the storage: counted once more
+    [self waitUntil:^BOOL { return calls >= 2; }];
     [self runMainFor:0.2];
     XCTAssertEqual(calls, 2);
     calls = 0;
@@ -1319,24 +1452,28 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         [self runMainFor:0.02];
     }
     [self runMainFor:0.1];
+    CFTimeInterval start = CACurrentMediaTime();
     changes.looks = 0;
     [self runMainFor:0.75];
-    XCTAssertGreaterThan(changes.looks, 1, @"as long as it is at work");
-    XCTAssertLessThan(changes.looks, 15, @"about 10");
+    [self waitUntil:^BOOL { return changes.looks > 1; }]; // as long as it is at work
+    XCTAssertLessThan(changes.looks, (CACurrentMediaTime() - start) / 0.05, @"about 13 a second");
     changes.version = 1; // the last change, without a notification
     changes.working = NO;
     [self waitUntil:^BOOL { return calls == 1; }];
-    [self runMainFor:0.1];
-    changes.looks = 0;
-    [self runMainFor:0.3];
-    XCTAssertEqual(changes.looks, 0, @"it has ended");
+    [self waitUntil:^BOOL { // it has ended; one look may still have been due
+        changes.looks = 0;
+        [self runMainFor:0.3];
+        return changes.looks == 0;
+    }];
     XCTAssertEqual(calls, 1);
     // a change within the quiet time of the last of several notifications
-    notify_post(changes.notificationName.UTF8String);
-    [self runMainFor:0.045];
-    notify_post(changes.notificationName.UTF8String);
-    [self runMainFor:0.045];
-    changes.version = 2;
+    [self repeatUntilDoneWithin:0.115 step:^(BOOL (^inTime)(void)) { // the quiet time of the second one ends 0.12 s after the first
+        notify_post(changes.notificationName.UTF8String);
+        [self runMainFor:0.045];
+        notify_post(changes.notificationName.UTF8String);
+        [self runMainFor:0.045];
+        if (inTime()) changes.version = 2;
+    }];
     [self waitUntil:^BOOL { return calls == 2; }];
     [observation invalidate];
 }
@@ -1345,12 +1482,18 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
     for (NSNotificationName name in @[UIApplicationDidEnterBackgroundNotification, UIApplicationWillTerminateNotification]) {
         HJDiskCache *cache = [self multiCacheNamed:name];
         XCTAssertTrue([cache storeObject:@"v" forKey:@"k"]);
-        [self holdProcessLockOf:[self pathNamed:name] forSeconds:2];
-        CFTimeInterval start = CACurrentMediaTime();
-        [NSNotificationCenter.defaultCenter postNotificationName:name object:UIApplication.sharedApplication];
-        // when the app ends there is no later: up to 1 s
-        XCTAssertLessThan(CACurrentMediaTime() - start, [name isEqual:UIApplicationWillTerminateNotification] ? 1.5 : 0.5);
+        HJHeldProcessLock *lock = [self holdProcessLockOf:[self pathNamed:name]];
+        // When the app ends there is no later: up to 1 s. A slow machine can only make it longer, so the fastest counts.
+        CFTimeInterval limit = [name isEqual:UIApplicationWillTerminateNotification] ? 1.5 : 0.5, fastest = DBL_MAX;
+        for (int i = 0; i < 10 && fastest >= limit && lock.held; i++) {
+            CFTimeInterval start = CACurrentMediaTime();
+            [NSNotificationCenter.defaultCenter postNotificationName:name object:UIApplication.sharedApplication];
+            fastest = MIN(fastest, CACurrentMediaTime() - start);
+        }
+        XCTAssertLessThan(fastest, limit);
+        XCTAssertTrue(lock.held);
         XCTAssertEqualObjects([cache objectForKey:@"k"], @"v");
+        [lock giveBack];
         XCTAssertTrue([cache storeObject:@"w" forKey:@"k"]);
     }
 }
@@ -1358,7 +1501,7 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
 - (void)testOpeningDoesNotHoldUpOtherDirectories {
     @autoreleasepool { XCTAssertTrue([[self multiCacheNamed:@"a"] storeObject:@"v" forKey:@"k"]); }
     [self runMainFor:0.3];
-    [self holdProcessLockOf:[self pathNamed:@"a"] forSeconds:1.5];
+    HJHeldProcessLock *lock = [self holdProcessLockOf:[self pathNamed:@"a"]];
     dispatch_group_t group = dispatch_group_create();
     NSMutableArray<HJDiskCache *> *opened = [NSMutableArray new];
     for (int i = 0; i < 4; i++) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1366,11 +1509,11 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
         @synchronized (opened) { [opened addObject:cache]; }
     });
     [NSThread sleepForTimeInterval:0.2];
-    CFTimeInterval start = CACurrentMediaTime();
     HJDiskCache *other = [[HJDiskCache alloc] initWithPath:[self pathNamed:@"b"]];
     XCTAssertTrue([other storeObject:@"o" forKey:@"k"]);
-    XCTAssertLessThan(CACurrentMediaTime() - start, 0.5);
+    XCTAssertTrue(lock.held);
     @synchronized (opened) { XCTAssertEqual(opened.count, 0, @"still waiting"); }
+    [lock giveBack];
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     XCTAssertEqual(opened.count, 4);
     for (HJDiskCache *cache in opened) XCTAssertEqual(cache, opened[0]);
@@ -1386,17 +1529,70 @@ static dispatch_semaphore_t gBrokenReading, gBrokenGo;
             notify_post("com.hj.cache.test.changes");
         };
         __block int calls = 0;
-        HJCacheObservation *observation = [[HJCacheObservation alloc] _initWithCache:self keys:@[@"k"] changes:changes
-                                                                             handler:^(NSArray<NSString *> *keys) { calls++; }];
-        XCTAssertEqual(calls, 0, @"not before it is returned");
-        if (late) { // too soon after that notification to send another
-            [self runMainFor:0.03];
-            changes.version++;
-        }
+        __block HJCacheObservation *observation = nil;
+        [self repeatUntilDoneWithin:late ? 0.07 : DBL_MAX step:^(BOOL (^inTime)(void)) {
+            dispatch_block_t before = changes.beforeRegistration;
+            [observation invalidate];
+            observation = [[HJCacheObservation alloc] _initWithCache:self keys:@[@"k"] changes:changes
+                                                             handler:^(NSArray<NSString *> *keys) { calls++; }];
+            XCTAssertEqual(calls, 0, @"not before it is returned");
+            if (late) [self runMainFor:0.03]; // too soon after that notification to send another
+            if (!inTime()) changes.beforeRegistration = before;
+            else if (late) changes.version++;
+        }];
         [self waitUntil:^BOOL { return calls == 1; }];
         [self runMainFor:0.2];
         XCTAssertEqual(calls, 1);
         [observation invalidate];
+    }
+}
+
+- (void)testFailedInitDoesNotTouchTheMutex {
+    NSString *path = [self pathNamed:@"single"];
+    HJDiskCache *single = [[HJDiskCache alloc] initWithPath:path];
+    XCTAssertNotNil(single);
+    [self assertFailedInitOf:HJDiskCache.class leavesLockAlone:^id(id cache) {
+        return [(HJDiskCache *)cache initWithPath:@""];
+    }];
+    [self assertFailedInitOf:HJDiskCache.class leavesLockAlone:^id(id cache) {
+        return [(HJDiskCache *)cache initWithPath:[self pathNamed:@"badtype"] storageType:(HJKVStorageType)99 inlineThreshold:0];
+    }];
+    [self assertFailedInitOf:HJDiskCache.class leavesLockAlone:^id(id cache) { // open for this process alone
+        return [(HJDiskCache *)cache initWithPath:path storageType:HJKVStorageTypeMixed inlineThreshold:20480 multiProcess:YES];
+    }];
+    [self assertFailedInitOf:HJDiskCache.class leavesLockAlone:^id(id cache) { // the open instance instead of this one
+        XCTAssertEqual([(HJDiskCache *)cache initWithPath:path], single);
+        return nil;
+    }];
+}
+
+- (void)testTrimToAgeHandlesNaNAndInfinitiesSafely {
+    HJDiskCache *cache = [[HJDiskCache alloc] initWithPath:[self pathNamed:@"age_nan"]];
+    XCTAssertNotNil(cache);
+    cache.autoTrimInterval = 0;
+    XCTAssertTrue([cache storeObject:@"keep" forKey:@"k"]);
+
+    id realKV = [cache valueForKey:@"_kv"];
+    HJDiskCacheTrimSpyProxy *spy = [[HJDiskCacheTrimSpyProxy alloc] initWithTarget:realKV];
+    @try {
+        [cache setValue:spy forKey:@"_kv"];
+
+        // C-L3: NaN must return immediately without UB cast or calling removeItemsEarlierThanTime:.
+        [cache trimToAge:NAN];
+        XCTAssertEqual(spy.removeEarlierCalls, 0, @"trimToAge:NAN must not invoke removeItemsEarlierThanTime:");
+        XCTAssertEqualObjects([cache objectForKey:@"k"], @"keep");
+
+        // +INFINITY: no-op, item remains.
+        [cache trimToAge:INFINITY];
+        XCTAssertEqual(spy.removeEarlierCalls, 0);
+        XCTAssertEqualObjects([cache objectForKey:@"k"], @"keep");
+
+        // -INFINITY: <= 0, removes all items.
+        [cache trimToAge:-INFINITY];
+        XCTAssertEqual([cache totalCount], 0);
+        XCTAssertNil([cache objectForKey:@"k"]);
+    } @finally {
+        [cache setValue:realKV forKey:@"_kv"];
     }
 }
 

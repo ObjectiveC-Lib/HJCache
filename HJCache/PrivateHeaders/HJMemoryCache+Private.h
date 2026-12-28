@@ -15,11 +15,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Tests only: called on the thread that has just given an object to another queue to release, before it goes on.
+extern _Atomic(void (* _Nullable)(void)) _HJMemoryCacheDidDispatchRelease;
+
 @interface HJMemoryCache ()
 
 /// `setObject:forKey:withCost:` that marks the entry with `token` (nil: no mark). Any later set of the key replaces
 /// the mark; a removal or an eviction drops it with the entry.
-/// If given, `release` receives work to run after the caller drops its own lock.
+/// If given, `release` receives work to run after the caller drops its own lock: exactly once. It owns what was replaced
+/// or evicted, which leaks when it is not run.
 - (void)_setObject:(nullable id)object
              forKey:(id)key
                cost:(NSUInteger)cost
@@ -53,7 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// removeAllObjects that leaves the entries of `keys` in place, in one step: a reader never misses them.
 - (void)_removeAllObjectsExceptForKeys:(NSArray *)keys;
-/// If given, `release` receives work to run after the caller drops its own lock.
+/// If given, `release` receives work to run after the caller drops its own lock: exactly once, as above.
 - (void)_removeAllObjectsExceptForKeys:(NSArray *)keys
                           releaseAfter:(dispatch_block_t _Nullable __strong * _Nullable)release;
 

@@ -1655,4 +1655,107 @@ static double HJPercentile(NSMutableArray<NSNumber *> *values, double p) {
     [self report:@"image_clear_idle" value:HJMedian(clearIdle) unit:@"ms"];
 }
 
+/// Writes without a pause, with the checkpoints as usual.
+- (void)testB46_DenseWrites {
+    [self benchDenseWritesWithoutCheckpoints:NO onTheMainThread:YES];
+    [self benchDenseWritesWithoutCheckpoints:NO onTheMainThread:NO];
+}
+
+/// The same with the queue of the checkpoints stopped, as when the cores are busy: a write on another thread than the main one
+/// empties the WAL itself (without that it grows by all that is written). The longest write is the one that does.
+- (void)testB47_DenseWritesWithoutCheckpoints {
+    [self benchDenseWritesWithoutCheckpoints:YES onTheMainThread:YES];
+    [self benchDenseWritesWithoutCheckpoints:YES onTheMainThread:NO];
+}
+
+- (void)benchDenseWritesWithoutCheckpoints:(BOOL)stopped onTheMainThread:(BOOL)onMain {
+    if (!onMain && NSThread.isMainThread) {
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [self benchDenseWritesWithoutCheckpoints:stopped onTheMainThread:NO];
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        return;
+    }
+    for (NSNumber *size in @[@100, @10240]) {
+        const int n = size.intValue > 1000 ? 12000 : 30000;
+        NSMutableData *value = [NSMutableData dataWithLength:size.unsignedIntegerValue];
+        arc4random_buf(value.mutableBytes, value.length);
+        NSMutableArray *total = [NSMutableArray array], *p50 = [NSMutableArray array], *p99 = [NSMutableArray array], *longest = [NSMutableArray array], *wal = [NSMutableArray array];
+        for (int r = 0; r < 3; r++) @autoreleasepool {
+            NSString *path = [self pathNamed:[NSString stringWithFormat:@"b46-%d-%d-%@-%d", onMain, stopped, size, r]];
+            HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeSQLite];
+            dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+            if (stopped) dispatch_suspend(queue);
+            NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:n];
+            NSString *file = [path stringByAppendingPathComponent:@"manifest.sqlite-wal"];
+            unsigned long long largest = 0;
+            CFTimeInterval sum = 0;
+            for (int i = 0; i < n; i++) @autoreleasepool {
+                NSString *key = [NSString stringWithFormat:@"k%d", i];
+                CFTimeInterval t = CACurrentMediaTime();
+                [kv saveItemWithKey:key value:value];
+                t = CACurrentMediaTime() - t;
+                sum += t;
+                [times addObject:@(t * 1e6)];
+                if (i % 50 == 0) largest = MAX(largest, [NSFileManager.defaultManager attributesOfItemAtPath:file error:NULL].fileSize);
+            }
+            if (stopped) dispatch_resume(queue);
+            [total addObject:@(n / sum)];
+            [p50 addObject:@(HJPercentile(times, 0.5))];
+            [p99 addObject:@(HJPercentile(times, 0.99))];
+            [longest addObject:@([times.lastObject doubleValue] / 1e3)];
+            [wal addObject:@(largest / 1048576.0)];
+        }
+        NSString *name = [NSString stringWithFormat:@"dense_%@_%@B_%@", onMain ? @"main" : @"other", size, stopped ? @"no_checkpoints" : @"writes"];
+        [self report:[name stringByAppendingString:@"_rate"] value:HJMedian(total) unit:@"op/s"];
+        [self report:[name stringByAppendingString:@"_p50"] value:HJMedian(p50) unit:@"us"];
+        [self report:[name stringByAppendingString:@"_p99"] value:HJMedian(p99) unit:@"us"];
+        [self report:[name stringByAppendingString:@"_max"] value:HJMedian(longest) unit:@"ms"];
+        [self report:[name stringByAppendingString:@"_wal"] value:HJMedian(wal) unit:@"MB"];
+    }
+}
+
+/// What the main thread waits for while another thread writes 10 KB values without a pause and the checkpoints are stopped:
+/// the longest read and write in 3 rounds of about 340 MB of WAL. The thread that empties the WAL holds the lock.
+- (void)testB48_MainThreadWhileTheWALIsEmptied {
+    NSMutableData *value = [NSMutableData dataWithLength:10240];
+    arc4random_buf(value.mutableBytes, value.length);
+    for (int writing = 0; writing < 2; writing++) {
+        NSMutableArray *longest = [NSMutableArray array], *p99 = [NSMutableArray array], *other = [NSMutableArray array];
+        for (int r = 0; r < 3; r++) @autoreleasepool {
+            HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:[self pathNamed:[NSString stringWithFormat:@"b48-%d-%d", writing, r]] type:HJKVStorageTypeSQLite];
+            [kv saveItemWithKey:@"read" value:value];
+            dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+            dispatch_suspend(queue);
+            __block atomic_bool done = false;
+            __block CFTimeInterval slowest = 0;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                for (int i = 0; i < 12000; i++) @autoreleasepool {
+                    CFTimeInterval t = CACurrentMediaTime();
+                    [kv saveItemWithKey:[NSString stringWithFormat:@"k%d", i] value:value];
+                    slowest = MAX(slowest, CACurrentMediaTime() - t);
+                }
+                atomic_store(&done, true);
+            });
+            NSMutableArray<NSNumber *> *times = [NSMutableArray array];
+            while (!atomic_load(&done)) @autoreleasepool {
+                CFTimeInterval t = CACurrentMediaTime();
+                if (writing) [kv saveItemWithKey:@"main" value:value];
+                else [kv getItemValueForKey:@"read"];
+                [times addObject:@((CACurrentMediaTime() - t) * 1e3)];
+                usleep(500);
+            }
+            dispatch_resume(queue);
+            [p99 addObject:@(HJPercentile(times, 0.99))];
+            [longest addObject:times.lastObject];
+            [other addObject:@(slowest * 1e3)];
+        }
+        NSString *name = writing ? @"main_write_while_emptied" : @"main_read_while_emptied";
+        [self report:[name stringByAppendingString:@"_max"] value:HJMedian(longest) unit:@"ms"];
+        [self report:[name stringByAppendingString:@"_p99"] value:HJMedian(p99) unit:@"ms"];
+        [self report:[name stringByAppendingString:@"_other_thread_max"] value:HJMedian(other) unit:@"ms"];
+    }
+}
+
 @end

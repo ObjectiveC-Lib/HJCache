@@ -77,6 +77,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// So it is for removeAllObjectsWithBlock: and its version with progress.
 - (void)removeObjectForKey:(NSString *)key withBlock:(nullable void(^)(NSString *key))block;
 
+/// Memory is always cleared. When the disk cannot be (see HJDiskCache), its entries can be read again.
 - (void)removeAllObjects;
 - (void)removeAllObjectsWithBlock:(void(^)(void))block;
 

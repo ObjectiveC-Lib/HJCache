@@ -19,34 +19,25 @@
 static const NSUInteger kHJMemoryCacheTrimBatch = 32;
 
 static inline dispatch_queue_t HJMemoryCacheGetReleaseQueue(void) {
-    return dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
+    // Not a lower priority: that may not run for seconds while the cores are busy, and the memory stays in use until then.
+    return dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
 }
 
-/// Hands `object` (a node or a value the cache no longer references) to the queue it must be released on,
-/// following releaseAsynchronously / releaseOnMainThread. Call it after the lock is released: when neither
-/// applies, the caller's own reference releases the object synchronously, outside the lock.
-static inline void HJMemoryCacheReleaseObject(id object, BOOL releaseAsynchronously, BOOL releaseOnMainThread) {
-    if (!object) return;
-    if (releaseAsynchronously) {
-        dispatch_queue_t queue = releaseOnMainThread ? dispatch_get_main_queue() : HJMemoryCacheGetReleaseQueue();
-        dispatch_async(queue, ^{
-            [object class]; // hold and release in queue
-        });
-    } else if (releaseOnMainThread && !pthread_main_np()) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [object class]; // hold and release in queue
-        });
-    }
-}
+_Atomic(void (*)(void)) _HJMemoryCacheDidDispatchRelease = NULL;
 
-/// Consumes the detached dictionary after unlocking. Release it directly for synchronous callers.
-static void HJMemoryCacheReleaseDictionary(CFMutableDictionaryRef dictionary, BOOL asynchronously, BOOL onMainThread) {
-    if (!dictionary) return;
+/// Releases what the cache has taken out: a value, a node, or a collection of nodes. It takes over the one reference the
+/// cache had (nothing for NULL), following releaseAsynchronously / releaseOnMainThread. Call it after the lock is
+/// released, and keep no reference of your own, neither in a variable of ARC nor in a block: the queue may be done with
+/// its reference first, and the object would then be deallocated here, on the wrong thread.
+static void HJMemoryCacheRelease(CFTypeRef CF_RELEASES_ARGUMENT reference, BOOL asynchronously, BOOL onMainThread) {
+    if (!reference) return;
     if (asynchronously || (onMainThread && !pthread_main_np())) {
         dispatch_queue_t queue = onMainThread ? dispatch_get_main_queue() : HJMemoryCacheGetReleaseQueue();
-        dispatch_async(queue, ^{ CFRelease(dictionary); });
+        dispatch_async(queue, ^{ CFRelease(reference); });
+        void (*hook)(void) = atomic_load_explicit(&_HJMemoryCacheDidDispatchRelease, memory_order_relaxed);
+        if (hook) hook();
     } else {
-        CFRelease(dictionary);
+        CFRelease(reference);
     }
 }
 
@@ -135,7 +126,8 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
 - (void)insertNodeAtHead:(_HJLinkedMapNode *)node;
 - (void)bringNodeToHead:(_HJLinkedMapNode *)node;
 - (void)removeNode:(_HJLinkedMapNode *)node;
-- (_HJLinkedMapNode *)removeTailNode;
+/// What still needs the node, holds it before (see HJMemoryCacheRelease).
+- (void)removeTailNode;
 - (CFMutableDictionaryRef)detachAll CF_RETURNS_RETAINED;
 @end
 
@@ -193,10 +185,9 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     if (_tail == node) _tail = node->_prev;
 }
 
-- (_HJLinkedMapNode *)removeTailNode {
-    if (!_tail) return nil;
+- (void)removeTailNode {
+    if (!_tail) return;
     
-    _HJLinkedMapNode *tail = _tail;
     CFDictionaryRemoveValue(_dic, (__bridge const void *)(_tail->_key));
     _totalCost -= _tail->_cost;
     _totalCount--;
@@ -206,7 +197,6 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
         _tail = _tail->_prev;
         _tail->_next = nil;
     }
-    return tail;
 }
 
 - (CFMutableDictionaryRef)detachAll {
@@ -251,7 +241,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     if (!current || !(interval > 0) || interval >= (double)(INT64_MAX / NSEC_PER_SEC)) return;
     interval = MAX(interval, 0.01);
     __weak typeof(self) _self = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         __strong typeof(_self) self = _self;
         if (![self _isAutoTrimGeneration:generation]) return;
         [self _trimInBackground];
@@ -303,31 +293,29 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     }
     BOOL finish = NO;
     BOOL releaseOnMainThread = NO;
+    BOOL releaseAsynchronously = NO;
     os_unfair_lock_lock(&_lock);
     finish = _lru->_totalCost <= costLimit;
     os_unfair_lock_unlock(&_lock);
     if (finish) return;
     
-    NSMutableArray *holder = [NSMutableArray new];
+    CFMutableArrayRef holder = CFArrayCreateMutable(CFAllocatorGetDefault(), 0, &kCFTypeArrayCallBacks);
     while (!finish) {
         os_unfair_lock_lock(&_lock);
         for (NSUInteger i = 0; i < kHJMemoryCacheTrimBatch; i++) {
-            _HJLinkedMapNode *node = (_lru->_totalCost > costLimit) ? [_lru removeTailNode] : nil;
-            if (!node) {
+            if (!(_lru->_totalCost > costLimit)) {
                 finish = YES;
                 break;
             }
-            [holder addObject:node];
+            CFArrayAppendValue(holder, (__bridge CFTypeRef)_lru->_tail);
+            [_lru removeTailNode];
         }
+        releaseAsynchronously = _lru->_releaseAsynchronously;
         releaseOnMainThread = _lru->_releaseOnMainThread;
         os_unfair_lock_unlock(&_lock);
     }
-    if (holder.count) {
-        dispatch_queue_t queue = releaseOnMainThread ? dispatch_get_main_queue() : HJMemoryCacheGetReleaseQueue();
-        dispatch_async(queue, ^{
-            [holder count]; // release in queue
-        });
-    }
+    if (CFArrayGetCount(holder) > 0) HJMemoryCacheRelease(holder, releaseAsynchronously, releaseOnMainThread);
+    else CFRelease(holder);
 }
 
 - (void)_trimToCount:(NSUInteger)countLimit {
@@ -337,31 +325,29 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     }
     BOOL finish = NO;
     BOOL releaseOnMainThread = NO;
+    BOOL releaseAsynchronously = NO;
     os_unfair_lock_lock(&_lock);
     finish = _lru->_totalCount <= countLimit;
     os_unfair_lock_unlock(&_lock);
     if (finish) return;
     
-    NSMutableArray *holder = [NSMutableArray new];
+    CFMutableArrayRef holder = CFArrayCreateMutable(CFAllocatorGetDefault(), 0, &kCFTypeArrayCallBacks);
     while (!finish) {
         os_unfair_lock_lock(&_lock);
         for (NSUInteger i = 0; i < kHJMemoryCacheTrimBatch; i++) {
-            _HJLinkedMapNode *node = (_lru->_totalCount > countLimit) ? [_lru removeTailNode] : nil;
-            if (!node) {
+            if (!(_lru->_totalCount > countLimit)) {
                 finish = YES;
                 break;
             }
-            [holder addObject:node];
+            CFArrayAppendValue(holder, (__bridge CFTypeRef)_lru->_tail);
+            [_lru removeTailNode];
         }
+        releaseAsynchronously = _lru->_releaseAsynchronously;
         releaseOnMainThread = _lru->_releaseOnMainThread;
         os_unfair_lock_unlock(&_lock);
     }
-    if (holder.count) {
-        dispatch_queue_t queue = releaseOnMainThread ? dispatch_get_main_queue() : HJMemoryCacheGetReleaseQueue();
-        dispatch_async(queue, ^{
-            [holder count]; // release in queue
-        });
-    }
+    if (CFArrayGetCount(holder) > 0) HJMemoryCacheRelease(holder, releaseAsynchronously, releaseOnMainThread);
+    else CFRelease(holder);
 }
 
 - (void)_trimToAge:(NSTimeInterval)ageLimit {
@@ -372,36 +358,35 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     BOOL finish = NO;
     NSTimeInterval now = CACurrentMediaTime();
     BOOL releaseOnMainThread = NO;
+    BOOL releaseAsynchronously = NO;
     os_unfair_lock_lock(&_lock);
     finish = !_lru->_tail || (now - _lru->_tail->_time) <= ageLimit;
     os_unfair_lock_unlock(&_lock);
     if (finish) return;
     
-    NSMutableArray *holder = [NSMutableArray new];
+    CFMutableArrayRef holder = CFArrayCreateMutable(CFAllocatorGetDefault(), 0, &kCFTypeArrayCallBacks);
     while (!finish) {
         os_unfair_lock_lock(&_lock);
         for (NSUInteger i = 0; i < kHJMemoryCacheTrimBatch; i++) {
-            _HJLinkedMapNode *node = (_lru->_tail && (now - _lru->_tail->_time) > ageLimit) ? [_lru removeTailNode] : nil;
-            if (!node) {
+            if (!(_lru->_tail && (now - _lru->_tail->_time) > ageLimit)) {
                 finish = YES;
                 break;
             }
-            [holder addObject:node];
+            CFArrayAppendValue(holder, (__bridge CFTypeRef)_lru->_tail);
+            [_lru removeTailNode];
         }
+        releaseAsynchronously = _lru->_releaseAsynchronously;
         releaseOnMainThread = _lru->_releaseOnMainThread;
         os_unfair_lock_unlock(&_lock);
     }
-    if (holder.count) {
-        dispatch_queue_t queue = releaseOnMainThread ? dispatch_get_main_queue() : HJMemoryCacheGetReleaseQueue();
-        dispatch_async(queue, ^{
-            [holder count]; // release in queue
-        });
-    }
+    if (CFArrayGetCount(holder) > 0) HJMemoryCacheRelease(holder, releaseAsynchronously, releaseOnMainThread);
+    else CFRelease(holder);
 }
 
 - (void)_appDidReceiveMemoryWarningNotification {
-    if (self.didReceiveMemoryWarningBlock) {
-        self.didReceiveMemoryWarningBlock(self);
+    void (^block)(HJMemoryCache *) = self.didReceiveMemoryWarningBlock;
+    if (block) {
+        block(self);
     }
     if (self.shouldRemoveAllObjectsOnMemoryWarning) {
         [self removeAllObjects];
@@ -409,8 +394,9 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
 }
 
 - (void)_appDidEnterBackgroundNotification {
-    if (self.didEnterBackgroundBlock) {
-        self.didEnterBackgroundBlock(self);
+    void (^block)(HJMemoryCache *) = self.didEnterBackgroundBlock;
+    if (block) {
+        block(self);
     }
     if (self.shouldRemoveAllObjectsWhenEnteringBackground) {
         [self removeAllObjects];
@@ -427,7 +413,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     if (_lru) {
         BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
         BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
-        HJMemoryCacheReleaseDictionary([_lru detachAll], releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheRelease([_lru detachAll], releaseAsynchronously, releaseOnMainThread);
     }
     CFTypeRef changes = atomic_load(&_changes);
     if (changes) CFRelease(changes);
@@ -544,7 +530,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     if (!key) return NO;
     uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     BOOL contains = HJNodeIsCurrent(node, version, _writes);
     os_unfair_lock_unlock(&_lock);
     return contains;
@@ -554,7 +540,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     if (!key) return nil;
     uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     if (!HJNodeIsCurrent(node, version, _writes)) node = nil;
     if (node) {
         node->_time = CACurrentMediaTime();
@@ -571,7 +557,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     NSData *data = nil;
     uint32_t version = atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     if (!HJNodeIsCurrent(node, version, _writes)) node = nil;
     if (node) {
         node->_time = CACurrentMediaTime();
@@ -620,34 +606,35 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     id storedKey = [key respondsToSelector:@selector(copyWithZone:)] ? [key copy] : key;
     // the limits are atomic properties set without the lock: read them through the getters, before the lock
     NSUInteger costLimit = self.costLimit, countLimit = self.countLimit;
-    id oldValue = nil;
-    NSData *oldExtendedData = nil; // released outside the lock too: it may have a deallocator block
-    _HJLinkedMapNode *evicted = nil;
+    // owned, released outside the lock (see HJMemoryCacheRelease)
+    CFTypeRef oldValue = NULL, evicted = NULL;
+    CFTypeRef oldExtendedData = NULL; // may have a deallocator block
     BOOL enqueueCostTrim = NO;
     uint32_t current = version ? *version : atomic_load_explicit(&_followsChanges, memory_order_relaxed) ? [self _versionOfKey:key] : 0;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     NSTimeInterval now = CACurrentMediaTime();
     if (node) {
         _lru->_totalCost -= node->_cost;
         _lru->_totalCost += cost;
         node->_cost = cost;
         node->_time = now;
-        oldValue = node->_value; // released below, outside the lock
+        oldValue = CFBridgingRetain(node->_value);
         node->_value = object;
         if (extendedData || node->_extendedData) { // rare: spares every other set the reference counting
-            oldExtendedData = node->_extendedData;
+            oldExtendedData = CFBridgingRetain(node->_extendedData);
             node->_extendedData = extendedData;
         }
         [_lru bringNodeToHead:node];
     } else {
-        node = _writes ? [_HJVersionedMapNode new] : [_HJLinkedMapNode new];
-        node->_cost = cost;
-        node->_time = now;
-        node->_key = storedKey;
-        node->_value = object;
-        if (extendedData) node->_extendedData = extendedData;
-        [_lru insertNodeAtHead:node];
+        _HJLinkedMapNode *added = _writes ? [_HJVersionedMapNode new] : [_HJLinkedMapNode new];
+        added->_cost = cost;
+        added->_time = now;
+        added->_key = storedKey;
+        added->_value = object;
+        if (extendedData) added->_extendedData = extendedData;
+        [_lru insertNodeAtHead:added]; // which keeps it
+        node = added;
     }
     node->_writeToken = token;
     node->_serial = ++_lastSerial;
@@ -659,7 +646,8 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     }
     enqueueCostTrim = [self _markCostTrimIfNeededLocked:costLimit];
     if (_lru->_totalCount > countLimit) {
-        evicted = [_lru removeTailNode];
+        evicted = CFBridgingRetain(_lru->_tail);
+        [_lru removeTailNode];
     }
     BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
     BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
@@ -668,14 +656,14 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     if (enqueueCostTrim) [self _enqueueCostTrim];
     if (release && (oldValue || evicted)) {
         *release = ^{
-            HJMemoryCacheReleaseObject(oldValue, releaseAsynchronously, releaseOnMainThread);
-            HJMemoryCacheReleaseObject(oldExtendedData, releaseAsynchronously, releaseOnMainThread);
-            HJMemoryCacheReleaseObject(evicted, releaseAsynchronously, releaseOnMainThread);
+            HJMemoryCacheRelease(oldValue, releaseAsynchronously, releaseOnMainThread);
+            HJMemoryCacheRelease(oldExtendedData, releaseAsynchronously, releaseOnMainThread);
+            HJMemoryCacheRelease(evicted, releaseAsynchronously, releaseOnMainThread);
         };
     } else {
-        HJMemoryCacheReleaseObject(oldValue, releaseAsynchronously, releaseOnMainThread);
-        HJMemoryCacheReleaseObject(oldExtendedData, releaseAsynchronously, releaseOnMainThread);
-        HJMemoryCacheReleaseObject(evicted, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheRelease(oldValue, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheRelease(oldExtendedData, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheRelease(evicted, releaseAsynchronously, releaseOnMainThread);
     }
 }
 
@@ -702,7 +690,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     NSUInteger costLimit = self.costLimit;
     BOOL enqueueCostTrim = NO;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     if (node && node->_writeToken == token) {
         _lru->_totalCost -= node->_cost;
         _lru->_totalCost += cost;
@@ -721,22 +709,23 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
 - (void)_removeObjectForKey:(id)key releaseAfter:(dispatch_block_t __strong *)release {
     if (!key) return;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    CFTypeRef removed = node ? CFBridgingRetain(node) : NULL;
     if (node) [_lru removeNode:node];
     BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
     BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
     os_unfair_lock_unlock(&_lock);
-    if (release && node) {
-        *release = ^{ HJMemoryCacheReleaseObject(node, releaseAsynchronously, releaseOnMainThread); };
+    if (release && removed) {
+        *release = ^{ HJMemoryCacheRelease(removed, releaseAsynchronously, releaseOnMainThread); };
     } else {
-        HJMemoryCacheReleaseObject(node, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheRelease(removed, releaseAsynchronously, releaseOnMainThread);
     }
 }
 
 - (uint64_t)_serialForKey:(id)key {
     if (!key) return 0;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     uint64_t serial = node ? node->_serial : 0;
     os_unfair_lock_unlock(&_lock);
     return serial;
@@ -745,13 +734,14 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
 - (void)_removeObjectForKey:(id)key serial:(uint64_t)serial {
     if (!key || serial == 0) return;
     os_unfair_lock_lock(&_lock);
-    _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+    __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
     if (node && node->_serial != serial) node = nil;
+    CFTypeRef removed = node ? CFBridgingRetain(node) : NULL;
     if (node) [_lru removeNode:node];
     BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
     BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
     os_unfair_lock_unlock(&_lock);
-    HJMemoryCacheReleaseObject(node, releaseAsynchronously, releaseOnMainThread);
+    HJMemoryCacheRelease(removed, releaseAsynchronously, releaseOnMainThread);
 }
 
 - (void)removeAllObjects {
@@ -771,7 +761,7 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
     BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
     BOOL releaseOnMainThread = _lru->_releaseOnMainThread;
     if (!oldDictionary) return nil;
-    return ^{ HJMemoryCacheReleaseDictionary(oldDictionary, releaseAsynchronously, releaseOnMainThread); };
+    return ^{ HJMemoryCacheRelease(oldDictionary, releaseAsynchronously, releaseOnMainThread); };
 }
 
 - (void)_removeAllObjectsExceptForKeys:(NSArray *)keys {
@@ -781,9 +771,15 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
 - (void)_removeAllObjectsExceptForKeys:(NSArray *)keys releaseAfter:(dispatch_block_t __strong *)release {
     os_unfair_lock_lock(&_lock);
     NSMutableArray<_HJLinkedMapNode *> *kept = [NSMutableArray new];
+    NSHashTable<_HJLinkedMapNode *> *seen = keys.count > 1
+        ? [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsStrongMemory]
+        : nil;
     for (id key in keys) {
-        _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
-        if (node) [kept addObject:node];
+        __unsafe_unretained _HJLinkedMapNode *node = CFDictionaryGetValue(_lru->_dic, (__bridge const void *)(key));
+        if (node && (!seen || ![seen containsObject:node])) {
+            [seen addObject:node];
+            [kept addObject:node];
+        }
     }
     CFMutableDictionaryRef oldDictionary = [_lru detachAll];
     BOOL releaseAsynchronously = _lru->_releaseAsynchronously;
@@ -796,11 +792,14 @@ static inline BOOL HJNodeIsCurrent(__unsafe_unretained _HJLinkedMapNode *found, 
         node->_prev = node->_next = nil;
         [_lru insertNodeAtHead:node];
     }
+    // not after the lock is released: another thread may remove one of them, and this would be the last reference
+    kept = nil;
+    seen = nil;
     os_unfair_lock_unlock(&_lock);
     if (release && oldDictionary) {
-        *release = ^{ HJMemoryCacheReleaseDictionary(oldDictionary, releaseAsynchronously, releaseOnMainThread); };
+        *release = ^{ HJMemoryCacheRelease(oldDictionary, releaseAsynchronously, releaseOnMainThread); };
     } else {
-        HJMemoryCacheReleaseDictionary(oldDictionary, releaseAsynchronously, releaseOnMainThread);
+        HJMemoryCacheRelease(oldDictionary, releaseAsynchronously, releaseOnMainThread);
     }
 }
 

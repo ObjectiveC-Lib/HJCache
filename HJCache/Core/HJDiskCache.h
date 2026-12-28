@@ -20,9 +20,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (readonly) NSUInteger inlineThreshold;
 /// See initWithPath:storageType:inlineThreshold:multiProcess:.
 @property (readonly) BOOL multiProcess;
-@property (nullable, copy) NSData *(^customArchiveBlock)(id object);
-@property (nullable, copy) id (^customUnarchiveBlock)(NSData *data);
-@property (nullable, copy) NSString *(^customFileNameBlock)(NSString *key);
+@property (nullable, copy) NSData * _Nullable (^customArchiveBlock)(id object);
+@property (nullable, copy) id _Nullable (^customUnarchiveBlock)(NSData *data);
+@property (nullable, copy) NSString * _Nullable (^customFileNameBlock)(NSString *key);
 
 #pragma mark - Limit
 
@@ -35,7 +35,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property NSUInteger freeDiskSpaceLimit;
 /// Seconds between two rounds of the auto trim (default 60). 0, a negative value, NaN or infinity turns it off: ageLimit
 /// and freeDiskSpaceLimit are then not applied unless you trim yourself. A value below 0.01 counts as 0.01. A new value
-/// takes effect at once.
+/// takes effect at once. A round can be late while the cores are busy.
 @property NSTimeInterval autoTrimInterval;
 @property BOOL errorLogsEnabled;
 /// What a write survives after a power loss (HJKVStorageDurability; the default is the fastest). Every level
@@ -73,6 +73,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)containsObjectForKey:(NSString *)key;
 - (void)containsObjectForKey:(NSString *)key withBlock:(void(^)(NSString *key, BOOL contains))block;
 
+/// Without a customUnarchiveBlock: an entry that cannot be unarchived is damaged, and is removed. One with an object, at
+/// any depth, of a class that this process does not have (stored by the app, read by its extension; a renamed class) is
+/// nil too, but is kept: containsObjectForKey: is YES, and a process with the class can read it.
 - (nullable id<NSCoding>)objectForKey:(NSString *)key;
 - (void)objectForKey:(NSString *)key withBlock:(void(^)(NSString *key, id<NSCoding> _Nullable object))block;
 
@@ -90,9 +93,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)removeObjectForKey:(NSString *)key withBlock:(nullable void(^)(NSString *key))block;
 /// Removes the keys in one go: one transaction per 256 keys instead of one per key (the lock is released between
 /// them). Same ordering as removeObjectForKey: for each key; the async variant runs in turn with the other async
-/// writes and calls `block` when done.
+/// writes and calls `block` when done. Keys that cannot be keys (empty, not UTF-8) are skipped.
 - (void)removeObjectsForKeys:(NSArray<NSString *> *)keys;
 - (void)removeObjectsForKeys:(NSArray<NSString *> *)keys withBlock:(nullable void(^)(void))block;
+/// Removes nothing when the database file cannot be deleted (no permission): the entries can still be read. The version
+/// with progress does not delete the file, and reports errors.
 - (void)removeAllObjects;
 - (void)removeAllObjectsWithBlock:(nullable void(^)(void))block;
 - (void)removeAllObjectsWithProgressBlock:(nullable void(^)(int removedCount, int totalCount))progress

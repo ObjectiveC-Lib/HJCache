@@ -36,7 +36,8 @@ typedef NS_ENUM(NSUInteger, HJKVStorageType) {
 /// YES is in the file system. The levels differ after a power loss or a kernel panic (see docs/ARCHITECTURE.md).
 typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
     /// The default, the fastest. After a power loss the database is intact, but the writes of the last moments
-    /// (since the last checkpoint) may be lost, and a data file may have lost its contents (empty, or zeros).
+    /// (since the last checkpoint) may be lost, and a data file may have lost its contents: a shorter or empty one is
+    /// a miss when it is read (see getItemForKey:), one with zeros in it cannot be told.
     HJKVStorageDurabilityDefault = 0,
     /// Each data file reaches the disk before its row is written (F_BARRIERFSYNC): after a power loss a row never
     /// points to a file without its contents. The writes of the last moments may still be lost.
@@ -48,18 +49,29 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 
 @interface HJKVStorageItem : NSObject
 @property (nonatomic, strong) NSString *key;
-@property (nonatomic, strong) NSData *value;
+@property (nonatomic, strong, nullable) NSData *value;
 @property (nonatomic, strong, nullable) NSString *filename;
 /// Value's size in bytes. 64-bit: a value stored as a file can be larger than 2GB.
 @property (nonatomic) int64_t size;
-@property (nonatomic) int modTime;
-@property (nonatomic) int accessTime;
+/// Last modification and access times in 64-bit Unix seconds.
+@property (nonatomic) int64_t modTime;
+@property (nonatomic) int64_t accessTime;
 @property (nonatomic, strong, nullable) NSData *extendedData;
 @end
 
 
 /// All methods are thread safe. Files are read and written without holding the internal lock,
 /// so reads of other keys are not blocked by a slow write of a large file.
+///
+/// manifest.sqlite-wal holds the latest changes until they are merged into the index, in the background as a rule. While
+/// writes keep coming it is kept at about 32MB. When the background work does not keep up, a write merges it at about 64MB:
+/// - Only a write on another thread than the main one. After writes on the main thread the next one elsewhere does it;
+///   while only the main thread writes, there is no limit.
+/// - It takes some tens of milliseconds (measured in the simulator, not on a device) and holds the internal lock: reads and
+///   writes of other threads, the main thread included, wait for it.
+/// - The WAL can still get larger: by what is written between two checks (every 128 writes or 4MB), by one very large value
+///   stored in the database, and as long as another connection or process reads or merges it. Writes do not fail then; the
+///   next try is made after another 32MB.
 @interface HJKVStorage : NSObject
 
 #pragma mark - Attribute
@@ -68,7 +80,7 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 @property (nonatomic, readonly) HJKVStorageType type;
 /// Whether other processes may use the directory too (see initWithPath:type:multiProcess:).
 @property (nonatomic, readonly) BOOL multiProcess;
-@property (nonatomic) BOOL errorLogsEnabled;
+@property (atomic) BOOL errorLogsEnabled;
 /// HJKVStorageDurabilityDefault unless set. Applies to the writes that start after it is set.
 @property (atomic) HJKVStorageDurability durability;
 
@@ -90,8 +102,10 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 /// time. Every one of them must use this version or later and pass YES; one that passes NO there loses writes and may
 /// damage what the others store. A write, a removal or a clear holds for all of them once it returned. A change waits
 /// for one of another process, also on the main thread; a read does not, not even while a change waits on another
-/// thread, nor does releasing the storage on the main thread. Each process has its own settings: use the same limits
-/// in all. A trim does not know of the last reads (256, or more while the lock is taken) of another process.
+/// thread, nor does releasing the storage on the main thread. Once that change has its turn it goes first: a read that
+/// begins then, on the main thread too, waits until the reads before it and the change are done (for the reads up to 1 s).
+/// Other processes cannot change anything meanwhile. Each process has its own settings: use the same limits in all. A trim
+/// does not know of the last reads (256, or more while the lock is taken) of another process.
 - (nullable instancetype)initWithPath:(NSString *)path type:(HJKVStorageType)type multiProcess:(BOOL)multiProcess NS_DESIGNATED_INITIALIZER;
 
 #pragma mark - Save Items
@@ -108,6 +122,7 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 /// Stores the file at `path` as the value of `key`. When the value is stored as a file (it has a filename and the
 /// type is not SQLite), it is moved (`moveFile` YES) or cloned/copied (NO) into the storage without being read into
 /// memory; otherwise it is read and stored inline, and removed afterwards if `moveFile` is YES.
+/// The file must be complete: one that grows or shrinks after this call is taken for damaged.
 /// The same filename rules apply. On failure a file that was to be moved is still at `path`, or put back there (not if
 /// something else is at `path` by then, or the process ends in between).
 - (BOOL)saveItemWithKey:(NSString *)key
@@ -123,17 +138,21 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 #pragma mark - Remove Items
 
 - (BOOL)removeItemForKey:(NSString *)key;
+/// Keys that cannot be keys (empty, or not UTF-8: half a surrogate pair) are skipped, the others removed, and the result
+/// is NO. Keys without an entry are no failure. On a database error the batch it happens in (up to 256 keys) is kept.
 - (BOOL)removeItemForKeys:(NSArray<NSString *> *)keys;
 /// Sizes are in bytes and 64-bit (the total of a cache can exceed 2GB). INT64_MAX means no limit.
 - (BOOL)removeItemsLargerThanSize:(int64_t)size;
 /// The next three go by the access times. When those of recent reads cannot be written, they remove nothing (more) and
 /// return NO, rather than remove what was just read.
-- (BOOL)removeItemsEarlierThanTime:(int)time;
+/// 64-bit Unix seconds: <= 0 is a no-op (returns YES); INT64_MAX removes all items.
+- (BOOL)removeItemsEarlierThanTime:(int64_t)time;
 - (BOOL)removeItemsToFitSize:(int64_t)maxSize;
 /// Counts stay `int` (INT_MAX means no limit): 2^31 entries cannot exist in one cache in practice.
 - (BOOL)removeItemsToFitCount:(int)maxCount;
 /// NO, with nothing removed, for a storage that a cache uses when it holds, or may hold (the database cannot be read
-/// now), the values of a cache of another format. So do the calls above when they leave nothing.
+/// now), the values of a cache of another format, and when the database file cannot be deleted (no permission): the
+/// entries can still be read. So do the calls above when they leave nothing.
 - (BOOL)removeAllItems;
 /// Stops with `error` YES when a batch fails, or when the storage's directory is replaced meanwhile (what was not yet
 /// removed is in the old directory; nothing of the new one is removed).
@@ -144,6 +163,10 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 
 #pragma mark - Get Items
 
+/// An entry whose data file is missing, empty, or not of the size that was stored (a power loss, or something changed the
+/// file) is a miss, and is removed: so for all calls that read the value or the extended data. getItemInfoForKey(s): and
+/// itemExistForKey: do not look at the file. For entries written by 1.0.x, or restored from a backup, the size is not
+/// compared: only an empty file is damaged.
 - (nullable HJKVStorageItem *)getItemForKey:(NSString *)key;
 - (nullable HJKVStorageItem *)getItemInfoForKey:(NSString *)key;
 - (nullable NSData *)getItemValueForKey:(NSString *)key;
@@ -156,8 +179,8 @@ typedef NS_ENUM(NSUInteger, HJKVStorageDurability) {
 - (nullable NSArray<HJKVStorageItem *> *)getItemInfoForKeys:(NSArray<NSString *> *)keys;
 - (nullable NSDictionary<NSString *, NSData *> *)getItemValueForKeys:(NSArray<NSString *> *)keys;
 /// Path of the data file that holds the value of `key`, or nil when there is no such entry, its value is
-/// stored in the database (inline), or the file is missing. Reads neither the value nor the extended data,
-/// and does not count as an access.
+/// stored in the database (inline), or the file is missing or damaged. Reads neither the value nor the extended data,
+/// and does not count as an access. Do not change the file: the entry would be taken for damaged, and removed.
 - (nullable NSString *)getItemFilePathForKey:(NSString *)key;
 
 #pragma mark - Manifest

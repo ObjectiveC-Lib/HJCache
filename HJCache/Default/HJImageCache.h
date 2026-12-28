@@ -68,9 +68,10 @@ NS_ASSUME_NONNULL_BEGIN
                 withType:(HJCachesType)type
                withBlock:(nullable void(^)(void))block;
 /// Like the withBlock: versions, and tells whether the image was stored. `completion` runs once, on a global queue
-/// (as `block`): NO when there is no image (nil, or `path` unreadable), it cannot be encoded, or the disk write failed
-/// (disk full, no permission, I/O error, storage not opened yet). YES for the memory cache alone, and for a write that
-/// a later write or removal of the key (or a removeAll) replaced before it reached the disk: that is not a failure.
+/// (as `block`): NO when there is no image (nil, or `path` unreadable), `type` contains neither `HJCachesTypeMemory`
+/// nor `HJCachesTypeDisk`, it cannot be encoded, or the disk write failed (disk full, no permission, I/O error,
+/// storage not opened yet). YES for the memory cache alone, and for a write that a later write or removal of the key
+/// (or a removeAll) replaced before it reached the disk: that is not a failure.
 /// A write that failed leaves the disk as it was: the image stored before, or an earlier write still encoding, is kept.
 /// The withBlock: versions now also call `block` in the cases that used to skip it (nil image, memory cache alone).
 /// A write keeps the cache alive until it is done.
@@ -107,7 +108,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Path of the file that holds the cached image, or nil when there is none: the key is not cached, or the
 /// image is small enough (up to the disk cache's `inlineThreshold`, 20KB by default) to be stored in the
-/// database. Use the get methods to read the image itself.
+/// database. Use the get methods to read the image itself. Do not change the file: the entry would be taken for damaged,
+/// and removed.
 - (nullable NSString *)getPathForKey:(NSString *)key;
 /// Preferred name for this key. Use getPathForKey: for the current file location.
 - (nullable NSString *)getFileNameForKey:(NSString *)key;

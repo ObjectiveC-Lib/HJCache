@@ -243,9 +243,109 @@ static NSData *HJImageOriginalMarker(void) {
     return marker;
 }
 
-/// `data` is stored for `image` only when it is the same picture as far as a get can tell: ImageIO decodes it
-/// (a small decode of the pixels themselves, so truncated data is refused; the status of ImageIO does not tell)
-/// at the image's pixel size (either way round: EXIF orientation). Otherwise the image is encoded, as before.
+static inline uint32_t HJBigEndian32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/// Whether a JPEG ends before its end marker. Data after that marker (padding, a second picture) is fine.
+static BOOL HJJPEGIsTruncated(const uint8_t *bytes, size_t length) {
+    size_t pos = 2;
+    while (pos < length) {
+        // the next marker; before it: the coded pixels after a start of scan, where an FF is followed by 00 or a restart
+        const uint8_t *found = memchr(bytes + pos, 0xFF, length - pos);
+        if (!found) return YES;
+        pos = (size_t)(found - bytes) + 1;
+        while (pos < length && bytes[pos] == 0xFF) pos++; // fill bytes
+        if (pos >= length) return YES;
+        uint8_t marker = bytes[pos++];
+        if (marker == 0xD9) return NO;
+        if (marker <= 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue; // these have no length
+        if (length - pos < 2) return YES;
+        size_t size = (size_t)bytes[pos] << 8 | bytes[pos + 1];
+        if (size < 2) return NO; // not understood
+        if (size > length - pos) return YES;
+        pos += size; // a thumbnail in the metadata has an end marker too: skipped with it
+        // In the coded pixels these two bytes are always the end marker: saves going through all of them.
+        if (marker == 0xDA && length - pos >= 2 && bytes[length - 2] == 0xFF && bytes[length - 1] == 0xD9) return NO;
+    }
+    return YES;
+}
+
+/// Whether a PNG (or APNG) ends before its IEND chunk.
+static BOOL HJPNGIsTruncated(const uint8_t *bytes, size_t length) {
+    for (size_t pos = 8;;) {
+        if (length - pos < 8) return YES;
+        size_t size = HJBigEndian32(bytes + pos);
+        if (memcmp(bytes + pos + 4, "IEND", 4) == 0 || size > INT32_MAX) return NO; // at the end, or not understood
+        if (length - pos < size + 12) return YES;
+        pos += size + 12;
+    }
+}
+
+/// Whether a GIF ends within a block. One that only lacks its trailer is not: some encoders leave it out.
+static BOOL HJGIFIsTruncated(const uint8_t *bytes, size_t length) {
+    if (length < 13) return YES;
+    size_t pos = 13;
+    if (bytes[10] & 0x80) pos += (size_t)3 << ((bytes[10] & 7) + 1); // global colors
+    while (pos < length) {
+        uint8_t block = bytes[pos];
+        if (block == 0x21) { // extension
+            pos += 2;
+        } else if (block == 0x2C) { // image: descriptor, colors, code size
+            if (length - pos < 10) return YES;
+            uint8_t flags = bytes[pos + 9];
+            pos += 11;
+            if (flags & 0x80) pos += (size_t)3 << ((flags & 7) + 1);
+        } else {
+            return NO; // the trailer, or not understood
+        }
+        uint8_t size;
+        do { // the data, in pieces; an empty one ends it
+            if (pos >= length) return YES;
+            size = bytes[pos];
+            pos += (size_t)size + 1;
+        } while (size);
+    }
+    return pos > length;
+}
+
+/// Whether the last box of an ISO media file (HEIC, AVIF) is longer than what is there.
+static BOOL HJISOMediaIsTruncated(const uint8_t *bytes, size_t length) {
+    size_t pos = 0;
+    while (length - pos >= 8) {
+        uint64_t size = HJBigEndian32(bytes + pos);
+        for (int i = 4; i < 8; i++) if (bytes[pos + i] < 0x20 || bytes[pos + i] > 0x7E) return NO; // no box: something appended
+        if (size == 1) {
+            if (length - pos < 16) return YES;
+            size = (uint64_t)HJBigEndian32(bytes + pos + 8) << 32 | HJBigEndian32(bytes + pos + 12);
+        }
+        if (size < 8) return NO; // 0: up to the end of the file; else not understood
+        if (size > length - pos) return YES;
+        pos += (size_t)size;
+    }
+    return NO;
+}
+
+/// Whether encoded image data ends too early, as its own structure tells. ImageIO decodes such data without an error (the
+/// missing part is grey), and its status does not tell. NO for formats that are not checked: TIFF, BMP...
+static BOOL HJImageDataIsTruncated(NSData *data) {
+    const uint8_t *bytes = data.bytes;
+    size_t length = data.length;
+    if (length < 12) return NO; // ImageIO tells
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8) return HJJPEGIsTruncated(bytes, length);
+    if (memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0) return HJPNGIsTruncated(bytes, length);
+    if (memcmp(bytes, "GIF8", 4) == 0) return HJGIFIsTruncated(bytes, length);
+    if (memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0) {
+        uint64_t size = (uint32_t)bytes[4] | (uint32_t)bytes[5] << 8 | (uint32_t)bytes[6] << 16 | (uint32_t)bytes[7] << 24;
+        return size + 8 > length;
+    }
+    if (memcmp(bytes + 4, "ftyp", 4) == 0) return HJISOMediaIsTruncated(bytes, length);
+    return NO;
+}
+
+/// `data` is stored for `image` only when it is the same picture as far as a get can tell: ImageIO decodes it (a small
+/// decode of the pixels themselves) at the image's pixel size (either way round: EXIF orientation), and it is not
+/// truncated. Otherwise the image is encoded, as before.
 static BOOL HJImageDataMatchesImage(NSData *data, UIImage *image) {
     CGImageRef cgImage = image.CGImage;
     if (data.length == 0 || !cgImage) return NO;
@@ -257,7 +357,7 @@ static BOOL HJImageDataMatchesImage(NSData *data, UIImage *image) {
         NSUInteger w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
         NSUInteger h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
         size_t iw = CGImageGetWidth(cgImage), ih = CGImageGetHeight(cgImage);
-        if ((w == iw && h == ih) || (w == ih && h == iw)) {
+        if (((w == iw && h == ih) || (w == ih && h == iw)) && !HJImageDataIsTruncated(data)) {
             NSDictionary *options = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
                                       (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
                                       (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @32};
@@ -691,7 +791,10 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 - (void)setImage:(UIImage *)image imageData:(NSData *)imageData forKey:(NSString *)key withType:(HJCachesType)type
       completion:(nullable void(^)(BOOL stored))completion {
     key = [key copy];
-    if (!key || image == nil) { HJImageCacheCallBack(completion, NO); return; }
+    if (!key || image == nil || (type & (HJCachesTypeMemory | HJCachesTypeDisk)) == 0) {
+        HJImageCacheCallBack(completion, NO);
+        return;
+    }
     imageData = [imageData copy]; // used later, on the codec queue
     
     _HJMemoryFillGuard *guard = _fillGuard;
@@ -877,7 +980,13 @@ static inline void HJImageCacheCallBack(void (^block)(BOOL stored), BOOL stored)
 
 - (void)getImageDataForKey:(NSString *)key withBlock:(void (^)(NSData *imageData))block {
     key = [key copy];
-    if (!key || !block) return;
+    if (!block) return;
+    if (!key) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            block(nil);
+        });
+        return;
+    }
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *data = [self getImageDataForKey:key];

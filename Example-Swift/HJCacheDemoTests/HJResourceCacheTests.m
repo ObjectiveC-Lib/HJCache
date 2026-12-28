@@ -6,6 +6,7 @@
 #import "HJCacheTestCase.h"
 #import <objc/runtime.h>
 #import <ImageIO/ImageIO.h>
+#import <AVFoundation/AVFoundation.h>
 #import <stdatomic.h>
 #if __has_include(<HJCache/HJResourceCache.h>)
 #import <HJCache/HJResourceCache.h>
@@ -63,7 +64,7 @@
         dispatch_semaphore_t release = self.gate;
         self.gate = nil; // only the first encode waits
         dispatch_semaphore_signal(self.encoding);
-        dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(release, HJTestGateDeadline());
     }
     return [super CGImage];
 }
@@ -78,14 +79,14 @@
 
 @interface HJDeferredAssetCache : HJResourceCache
 @property (copy) void (^imageResult)(NSData *, NSString *);
-@property (copy) void (^videoResult)(NSString *, NSString *, BOOL, NSURL *);
+@property (copy) void (^videoResult)(NSString *, NSString *, BOOL, AVURLAsset *);
 @end
 
 @implementation HJDeferredAssetCache
 - (void)_requestImageDataForAsset:(PHAsset *)asset handler:(void (^)(NSData *, NSString *))handler {
     self.imageResult = handler;
 }
-- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *, NSString *, BOOL, NSURL *))handler {
+- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *, NSString *, BOOL, AVURLAsset *))handler {
     self.videoResult = handler;
 }
 @end
@@ -99,7 +100,7 @@
 - (void)_requestImageDataForAsset:(PHAsset *)asset handler:(void (^)(NSData *, NSString *))handler {
     [self.requests addObject:[handler copy]];
 }
-- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *, NSString *, BOOL, NSURL *))handler {
+- (void)_exportVideo:(PHAsset *)asset handler:(void (^)(NSString *, NSString *, BOOL, AVURLAsset *))handler {
     [self.requests addObject:[handler copy]];
 }
 @end
@@ -151,7 +152,7 @@
     [cache setData:later forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:nil];
     cache.imageResult(earlier, nil);
     cache.imageResult = nil;
-    [self waitForExpectationsWithTimeout:5 handler:nil];
+    [self waitForExpectationsWithTimeout:kHJTestHangTimeout handler:nil];
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], later);
 }
 
@@ -174,9 +175,9 @@
     }];
     cache.imageResult(nil, nil);
     cache.imageResult = nil;
-    [self waitForExpectations:@[failed] timeout:5];
+    [self waitForExpectations:@[failed] timeout:kHJTestHangTimeout];
     dispatch_semaphore_signal(gate);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertNotNil([cache dataForKey:@"k" type:HJResourceTypeImage]);
 }
 
@@ -200,10 +201,10 @@
     }];
     cache.imageResult(earlier, nil);
     cache.imageResult = nil;
-    [self waitForExpectations:@[assetDone] timeout:5];
+    [self waitForExpectations:@[assetDone] timeout:kHJTestHangTimeout];
     XCTAssertTrue([cache imageForKey:@"k"] == image);
     dispatch_semaphore_signal(gate);
-    [self waitForExpectations:@[imageDone] timeout:5];
+    [self waitForExpectations:@[imageDone] timeout:kHJTestHangTimeout];
     NSData *stored = [cache dataForKey:@"k" type:HJResourceTypeImage];
     XCTAssertNotNil(stored);
     XCTAssertNotEqualObjects(stored, earlier);
@@ -231,7 +232,7 @@
         cache.imageResult(laterFails.boolValue ? nil : second, nil);
         cache.imageResult = nil;
         firstResult(first, nil);
-        [self waitForExpectations:@[done] timeout:5];
+        [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
         XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], laterFails.boolValue ? first : second);
     }
 }
@@ -257,7 +258,7 @@
     cache.imageResult = nil;
     [cache setData:large forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:completion];
     [cache setFileAtPath:file forKey:@"k" type:HJResourceTypeImage extendedData:nil completion:completion];
-    [self waitForExpectations:@[failed] timeout:5];
+    [self waitForExpectations:@[failed] timeout:kHJTestHangTimeout];
     XCTAssertTrue([cache imageForKey:@"k"] == image);
 
     // once it can be written, the stored data takes the place of the image in memory
@@ -265,7 +266,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setData:UIImagePNGRepresentation([self noiseImageWithSize:CGSizeMake(150, 150)]) forKey:@"k" type:HJResourceTypeImage
           mimeType:nil extendedData:nil completion:^(HJResourceType type, BOOL success) { XCTAssertTrue(success); [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual(CGImageGetWidth([cache imageForKey:@"k"].CGImage), (size_t)150);
 }
 
@@ -282,16 +283,16 @@
         dispatch_semaphore_t gate = image.gate;
         void (^completion)(HJResourceType, BOOL) = ^(HJResourceType type, BOOL success) { XCTAssertTrue(success); [earlier fulfill]; };
         if (useAsset.boolValue) [cache setAsset:(PHAsset *)asset forKey:@"k" extendedData:nil completion:completion];
-        dispatch_async([cache valueForKey:@"queue"], ^{ dispatch_semaphore_wait(hold, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)); });
+        dispatch_async([cache valueForKey:@"queue"], ^{ dispatch_semaphore_wait(hold, HJTestGateDeadline()); });
         if (useAsset.boolValue) cache.imageResult(png, @"public.png");
         else [cache setData:png forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:completion];
         cache.imageResult = nil;
         [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL success) { XCTAssertTrue(success); [later fulfill]; }];
         dispatch_semaphore_signal(hold);
-        [self waitForExpectations:@[earlier] timeout:5];
+        [self waitForExpectations:@[earlier] timeout:kHJTestHangTimeout];
         XCTAssertTrue([cache imageForKey:@"k"] == image, @"asset %@", useAsset);
         dispatch_semaphore_signal(gate);
-        [self waitForExpectations:@[later] timeout:5];
+        [self waitForExpectations:@[later] timeout:kHJTestHangTimeout];
         XCTAssertTrue([cache imageForKey:@"k"] == image);
     }
     XCTAssertEqual([[cache valueForKey:@"imagesInMemory"] count], 0u, @"nothing is kept once the writes have ended");
@@ -307,32 +308,31 @@
         XCTestExpectation *first = [self expectationWithDescription:@"first"];
         first.expectedFulfillmentCount = 2;
         for (NSString *key in @[@"k", @"old"]) [cache setImage:before forKey:key completion:^(HJResourceType type, BOOL ok) { [first fulfill]; }];
-        [self waitForExpectations:@[first] timeout:5];
+        [self waitForExpectations:@[first] timeout:kHJTestHangTimeout];
 
         dispatch_queue_t queue = [cache valueForKey:@"queue"];
         dispatch_semaphore_t hold = dispatch_semaphore_create(0), started = dispatch_semaphore_create(0);
         dispatch_async(queue, ^{
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(hold, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(hold, HJTestGateDeadline());
         });
         dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
         XCTestExpectation *removed = [self expectationWithDescription:@"removed"], *stored = [self expectationWithDescription:@"stored"];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [self runUntilItWaits:^{ // in the queue
             if (mode == 0) { [cache removeResourceForKey:@"k" type:nil]; [cache removeResourceForKey:@"old" type:nil]; }
             else if (mode == 1) [cache removeAllResourcesOfType:nil];
             else { [cache moveKey:@"k" fromType:HJResourceTypeImage toType:HJResourceTypeOther]; [cache removeResourceForKey:@"old" type:nil]; }
             [removed fulfill];
-        });
-        usleep(100000); // the removal waits in the queue
+        }];
         HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
         dispatch_semaphore_t gate = image.gate;
         [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL ok) { XCTAssertTrue(ok); [stored fulfill]; }];
         dispatch_semaphore_signal(hold);
-        [self waitForExpectations:@[removed] timeout:5];
+        [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
         XCTAssertTrue([cache imageForKey:@"k"] == image, @"mode %d", mode);
         XCTAssertNil([cache imageForKey:@"old"], @"mode %d", mode);
         dispatch_semaphore_signal(gate);
-        [self waitForExpectations:@[stored] timeout:5];
+        [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
         XCTAssertTrue([cache imageForKey:@"k"] == image);
         if (mode == 1) [cache removeAllResourcesOfType:nil];
         else [cache removeResourceForKey:@"k" type:nil];
@@ -358,7 +358,7 @@
                 XCTAssertEqual(ok, [type isEqualToString:HJResourceTypeAudio]);
                 [stored fulfill];
             }];
-            [self waitForExpectations:@[stored] timeout:5];
+            [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
         }
         XCTAssertFalse([cache moveKey:@"k" fromType:HJResourceTypeAudio toType:HJResourceTypeOther]);
         [cache removeResourceForKey:@"k" type:HJResourceTypeOther];
@@ -392,7 +392,7 @@
         XCTAssertTrue(ok);
         [stored fulfill];
     }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     [cache removeAllResourcesOfType:HJResourceTypeOther];
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeAudio], data);
 }
@@ -407,7 +407,7 @@
     NSData *data = [self dataOfLength:50000 seed:1];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setData:data forKey:@"k" type:HJResourceTypeOther mimeType:nil extendedData:nil completion:^(HJResourceType t, BOOL ok) { [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertFalse([cache moveKey:@"k" fromType:HJResourceTypeOther toType:HJResourceTypeAudio]);
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeOther], data);
 }
@@ -418,7 +418,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setImage:image forKey:@"k" completion:^(HJResourceType type, BOOL ok) { [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     HJDiskCache *images = [cache diskCacheForType:HJResourceTypeImage];
     images.errorLogsEnabled = NO;
     void (^sql)(const char *) = ^(const char *statement) {
@@ -450,8 +450,43 @@
     }];
     cache.imageResult(data, nil);
     cache.imageResult = nil;
-    [self waitForExpectationsWithTimeout:5 handler:nil];
+    [self waitForExpectationsWithTimeout:kHJTestHangTimeout handler:nil];
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], data);
+}
+
+/// The file of an asset of Photos may only be readable as long as the asset lives: it is kept until the file was copied,
+/// both when that file is what `videoAssetStorage` asks for and when it stands in for a failed export.
+- (void)testTheVideoAssetIsKeptUntilItsFileIsCopied {
+    NSString *file = [self pathNamed:@"IMG_1.mov"];
+    NSData *content = [self dataOfLength:4096 seed:1];
+    XCTAssertTrue([content writeToFile:file atomically:YES]);
+    for (int fallback = 0; fallback < 2; fallback++) {
+        NSString *key = @(fallback).stringValue;
+        HJDeferredAssetCache *cache = [[HJDeferredAssetCache alloc] initWithPath:[self pathNamed:@"assets"]];
+        HJTestMediaAsset *asset = [HJTestMediaAsset new];
+        asset.mediaType = PHAssetMediaTypeVideo;
+        XCTestExpectation *finished = [self expectationWithDescription:@"stored"];
+        [cache setAsset:(PHAsset *)asset forKey:key extendedData:nil completion:^(HJResourceType type, BOOL success) {
+            XCTAssertTrue(success);
+            [finished fulfill];
+        }];
+        dispatch_semaphore_t go = dispatch_semaphore_create(0);
+        dispatch_queue_t queue = [cache valueForKey:@"_queue"];
+        dispatch_async(queue, ^{ dispatch_semaphore_wait(go, HJTestGateDeadline()); });
+        __weak AVURLAsset *kept = nil;
+        @autoreleasepool {
+            AVURLAsset *original = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:file] options:nil];
+            kept = original;
+            cache.videoResult(fallback ? nil : file, fallback ? nil : @"mov", NO, original);
+            cache.videoResult = nil;
+        }
+        XCTAssertNotNil(kept, @"the copy has not begun");
+        dispatch_semaphore_signal(go);
+        [self waitForExpectations:@[finished] timeout:kHJTestHangTimeout];
+        XCTAssertTrue([self waitUntil:^BOOL { return kept == nil; } timeout:kHJTestHangTimeout], @"released afterwards");
+        XCTAssertEqualObjects([cache dataForKey:key type:HJResourceTypeVideo], content);
+        XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:file], @"copied, not moved");
+    }
 }
 
 - (void)testDeferredVideoAssetDoesNotReturnAfterClear {
@@ -468,7 +503,7 @@
     [cache removeAllResourcesOfType:nil];
     cache.videoResult(export, @"mov", YES, nil);
     cache.videoResult = nil;
-    [self waitForExpectationsWithTimeout:5 handler:nil];
+    [self waitForExpectationsWithTimeout:kHJTestHangTimeout handler:nil];
     XCTAssertFalse([cache containsResourceForKey:@"k" type:HJResourceTypeVideo]);
     XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:export]);
 }
@@ -521,7 +556,7 @@
         stored = success ? storedType : nil;
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     return stored;
 }
 
@@ -532,7 +567,7 @@
         stored = success ? storedType : nil;
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     return stored;
 }
 
@@ -696,7 +731,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(10, 10) opaque:NO];
     [cache setImage:image forKey:@"i"];
     XCTAssertEqual([cache imageForKey:@"i"], image);
-    XCTAssertTrue([self waitUntil:^BOOL{ return [cache dataForKey:@"i" type:HJResourceTypeImage] != nil; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [cache dataForKey:@"i" type:HJResourceTypeImage] != nil; } timeout:kHJTestHangTimeout]);
     [cache.imageMemoryCache removeAllObjects];
     UIImage *loaded = [cache imageForKey:@"i"];
     XCTAssertEqual(CGImageGetWidth(loaded.CGImage), (size_t)10);
@@ -837,7 +872,7 @@
     }
     dispatch_semaphore_t go = dispatch_semaphore_create(0);
     dispatch_async([cache valueForKey:@"queue"], ^{
-        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(go, HJTestGateDeadline());
     });
     XCTestExpectation *done = [self expectationWithDescription:@"both audio writes"];
     done.expectedFulfillmentCount = 2;
@@ -851,7 +886,7 @@
     [cache setFileAtPath:path forKey:@"file" type:type extendedData:nil completion:completion];
     [type setString:HJResourceTypeOther];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     for (NSString *key in @[@"data", @"file"]) {
         XCTAssertEqualObjects([cache dataForKey:key type:HJResourceTypeOther], original);
         XCTAssertEqualObjects([cache dataForKey:key type:HJResourceTypeAudio], incoming);
@@ -922,7 +957,7 @@
             (void)[cache typesForKey:key];
         });
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return dispatch_group_wait(group, DISPATCH_TIME_NOW) == 0; } timeout:20]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return dispatch_group_wait(group, DISPATCH_TIME_NOW) == 0; } timeout:kHJTestHangTimeout]);
     for (int i = 0; i < 20; i++) {
         NSString *key = [NSString stringWithFormat:@"k%d", i];
         // i % 20 == i: the last write of key k<i> was at index 180 + i
@@ -994,10 +1029,10 @@
         [cache imageForKey:key];
         [got fulfill];
     });
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     write();
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[got] timeout:5];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
 }
 
 - (HJGatedResourceCache *)gatedCacheWithOldImageForKey:(NSString *)key {
@@ -1068,7 +1103,7 @@
             [got fulfill];
         }];
     }
-    [self waitForExpectations:@[got] timeout:30];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
     NSInteger cap = MAX(2, (NSInteger)NSProcessInfo.processInfo.activeProcessorCount);
     XCTAssertLessThanOrEqual(cache.maxConcurrentDecodes, cap);
 }
@@ -1088,10 +1123,10 @@
         [got fulfill];
     };
     [cache imageForKey:@"k" completion:check];
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     for (int i = 1; i < n; i++) [cache imageForKey:@"k" completion:check];
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[got] timeout:5];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
     XCTAssertEqual(cache.decodes, 1);
 }
 
@@ -1102,12 +1137,12 @@
     XCTestExpectation *first = [self expectationWithDescription:@"first"];
     XCTestExpectation *second = [self expectationWithDescription:@"second"];
     [cache imageForKey:@"k" completion:^(UIImage *image) { [first fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(cache.reading, HJTestHangDeadline()), 0);
     [self store:[self imageDataOfType:@"public.png" size:CGSizeMake(9, 9)] key:@"k" type:HJResourceTypeImage mime:nil extended:nil in:cache];
     __block UIImage *later = nil;
     [cache imageForKey:@"k" completion:^(UIImage *image) { later = image; [second fulfill]; }];
     dispatch_semaphore_signal(cache.go);
-    [self waitForExpectations:@[first, second] timeout:5];
+    [self waitForExpectations:@[first, second] timeout:kHJTestHangTimeout];
     XCTAssertEqual(CGImageGetWidth(later.CGImage), (size_t)9);
 }
 
@@ -1121,11 +1156,11 @@
     return image;
 }
 
-/// Runs `block` on another thread; YES if it returned within `timeout`.
-- (BOOL)returnsWithin:(NSTimeInterval)timeout block:(dispatch_block_t)block {
+/// Runs `block` on another thread; YES if it returned, while what the test holds is still held.
+- (BOOL)returns:(dispatch_block_t)block {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ block(); dispatch_semaphore_signal(done); });
-    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) == 0;
+    return dispatch_semaphore_wait(done, HJTestHangDeadline()) == 0;
 }
 
 - (void)testARemovalDoesNotWaitForAnImageBeingEncoded {
@@ -1134,12 +1169,12 @@
     HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
     dispatch_semaphore_t release = image.gate;
     [cache setImage:image forKey:@"k"];
-    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, HJTestHangDeadline()), 0);
 
-    BOOL returned = [self returnsWithin:2 block:^{ [cache removeResourceForKey:@"other" type:nil]; }];
+    BOOL returned = [self returns:^{ [cache removeResourceForKey:@"other" type:nil]; }];
     dispatch_semaphore_signal(release);
     XCTAssertTrue(returned, @"a removal waits for the disk, not for an image being encoded");
-    XCTAssertTrue([self waitUntil:^BOOL{ return [[cache diskCacheForType:HJResourceTypeImage] containsObjectForKey:@"k"]; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [[cache diskCacheForType:HJResourceTypeImage] containsObjectForKey:@"k"]; } timeout:kHJTestHangTimeout]);
     XCTAssertFalse([cache containsResourceForKey:@"other" type:HJResourceTypeOther]);
 }
 
@@ -1148,7 +1183,7 @@
     HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
     dispatch_semaphore_t release = image.gate;
     [cache setImage:image forKey:@"k"];
-    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, HJTestHangDeadline()), 0);
     __block atomic_bool returned = false;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         [cache removeResourceForKey:@"k" type:HJResourceTypeImage];
@@ -1156,7 +1191,7 @@
     });
     usleep(200000);
     dispatch_semaphore_signal(release);
-    XCTAssertTrue([self waitUntil:^BOOL{ return atomic_load(&returned); } timeout:25]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return atomic_load(&returned); } timeout:kHJTestHangTimeout]);
     [cache removeAllResourcesOfType:@"none"]; // after every queued write
     usleep(200000);
     [cache removeAllResourcesOfType:@"none"];
@@ -1169,13 +1204,13 @@
     HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
     dispatch_semaphore_t release = image.gate;
     [cache setImage:image forKey:@"k"];
-    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, HJTestHangDeadline()), 0);
     NSData *later = [self imageDataOfType:@"public.png" size:CGSizeMake(9, 9)];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache setData:later forKey:@"k" type:HJResourceTypeImage mimeType:nil extendedData:nil completion:^(HJResourceType t, BOOL ok) { [stored fulfill]; }];
     usleep(200000);
     dispatch_semaphore_signal(release);
-    [self waitForExpectations:@[stored] timeout:25];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     usleep(300000);
     [cache removeAllResourcesOfType:@"none"];
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], later);
@@ -1188,10 +1223,12 @@
     HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
     dispatch_semaphore_t release = image.gate;
     [cache setImage:image forKey:@"k"];
-    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
-    [cache setImage:[self noiseImageWithSize:CGSizeMake(7, 7)] forKey:@"k"];
+    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, HJTestHangDeadline()), 0);
+    XCTestExpectation *later = [self expectationWithDescription:@"later"];
+    [cache setImage:[self noiseImageWithSize:CGSizeMake(7, 7)] forKey:@"k" completion:^(HJResourceType type, BOOL ok) { [later fulfill]; }];
     usleep(200000);
     dispatch_semaphore_signal(release);
+    [self waitForExpectations:@[later] timeout:kHJTestHangTimeout];
     usleep(300000);
     [cache removeAllResourcesOfType:@"none"];
     [cache.imageMemoryCache removeAllObjects];
@@ -1203,12 +1240,12 @@
     HJBlockingEncodeImage *image = [self blockingImageWithSize:CGSizeMake(20, 20)];
     dispatch_semaphore_t release = image.gate;
     [cache setImage:image forKey:@"k"];
-    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(image.encoding, HJTestHangDeadline()), 0);
     __block atomic_bool returned = false;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ [cache removeAllResourcesOfType:nil]; atomic_store(&returned, true); });
     usleep(200000);
     dispatch_semaphore_signal(release);
-    XCTAssertTrue([self waitUntil:^BOOL{ return atomic_load(&returned); } timeout:25]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return atomic_load(&returned); } timeout:kHJTestHangTimeout]);
     usleep(300000);
     [cache removeAllResourcesOfType:@"none"];
     XCTAssertFalse([[cache diskCacheForType:HJResourceTypeImage] containsObjectForKey:@"k"]);
@@ -1228,7 +1265,7 @@
         type = t; ok = success;
         [stored fulfill];
     }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertTrue(ok);
     XCTAssertEqualObjects(type, HJResourceTypeImage);
     NSData *first = [cache dataForKey:@"k" type:HJResourceTypeImage];
@@ -1242,7 +1279,7 @@
         XCTAssertNil(t);
         [nilImage fulfill];
     }];
-    [self waitForExpectations:@[nilImage] timeout:5];
+    [self waitForExpectations:@[nilImage] timeout:kHJTestHangTimeout];
 
     [self setTempDirectoriesUnder:path writable:NO];
     XCTestExpectation *failed = [self expectationWithDescription:@"failed"];
@@ -1251,7 +1288,7 @@
         XCTAssertNil(t);
         [failed fulfill];
     }];
-    [self waitForExpectations:@[failed] timeout:5];
+    [self waitForExpectations:@[failed] timeout:kHJTestHangTimeout];
     [self setTempDirectoriesUnder:path writable:YES];
     XCTAssertEqualObjects([cache dataForKey:@"k" type:HJResourceTypeImage], first, @"the old image is kept on disk");
 }
@@ -1284,7 +1321,7 @@
         }];
     }];
     @autoreleasepool { change(cache); } // the image may be autoreleased on its way out of memory
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache.imageMemoryCache objectForKey:@"new"], later);
     XCTAssertNotNil([cache dataForKey:@"new" type:HJResourceTypeImage]);
 }
@@ -1329,7 +1366,7 @@
     }];
     [extended resetBytesInRange:NSMakeRange(0, extended.length)];
     [mimeType setString:@"video/mp4"];
-    [self waitForExpectations:@[done] timeout:10];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache extendedDataForKey:@"data" type:HJResourceTypeAudio], expected);
     XCTAssertEqualObjects([cache extendedDataForKey:@"file" type:HJResourceTypeOther], expected);
 }
@@ -1359,13 +1396,13 @@
     XCTAssertFalse([self waitUntil:^BOOL{ return weakCache == nil; } timeout:0.3], @"kept for Photos");
     @autoreleasepool {
         void (^image)(NSData *, NSString *) = requests[0];
-        void (^video)(NSString *, NSString *, BOOL, NSURL *) = requests[1];
+        void (^video)(NSString *, NSString *, BOOL, AVURLAsset *) = requests[1];
         image([self dataOfLength:64 seed:1], @"public.jpeg");
         video(export, @"mov", YES, nil);
         [requests removeAllObjects];
     }
-    [self waitForExpectations:@[stored] timeout:5];
-    XCTAssertTrue([self waitUntil:^BOOL{ return weakCache == nil; } timeout:5], @"released once done");
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
+    XCTAssertTrue([self waitUntil:^BOOL{ return weakCache == nil; } timeout:kHJTestHangTimeout], @"released once done");
     HJResourceCache *cache = [self cacheNamed:@"r"];
     XCTAssertTrue([cache containsResourceForKey:@"k" type:HJResourceTypeImage]);
     XCTAssertTrue([cache containsResourceForKey:@"k" type:HJResourceTypeVideo]);
@@ -1379,7 +1416,7 @@
         XCTAssertTrue(ok);
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache dataForKey:@"a\0b" type:HJResourceTypeVideo], data);
 }
 
@@ -1398,7 +1435,7 @@
                 XCTAssertTrue(ok);
                 [stored fulfill];
             }];
-            [self waitForExpectations:@[stored] timeout:5];
+            [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
             HJDiskCache *source = [cache diskCacheForType:HJResourceTypeOther];
             cache.afterStore = ^{
                 XCTAssertTrue([source _setValue:writes[i][0] filename:@"k" extendedData:writes[i][1] forKey:@"k"]);
@@ -1435,14 +1472,14 @@
     late.directoryName = @"Later";
     XCTAssertFalse([cache registerType:HJResourceTypeImage configuration:late]);
     cache.imageResult([self dataOfLength:64 seed:1], @"public.jpeg");
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache diskCacheForType:HJResourceTypeImage].path.lastPathComponent, @"Images");
 
     HJResourceCache *reading = [self cacheNamed:@"r2"];
     XCTestExpectation *read = [self expectationWithDescription:@"read"];
     [reading imageForKey:@"k" completion:^(UIImage *image) { [read fulfill]; }];
     XCTAssertFalse([reading registerType:HJResourceTypeImage configuration:late]);
-    [self waitForExpectations:@[read] timeout:5];
+    [self waitForExpectations:@[read] timeout:kHJTestHangTimeout];
 }
 
 #pragma mark - Several processes
@@ -1463,7 +1500,7 @@
         [stored fulfill];
     }];
     XCTAssertEqual([cache imageForKey:@"k"], small);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertNotNil([cache imageForKey:@"k"]);
     XCTAssertTrue([cache diskCacheForType:HJResourceTypeImage].multiProcess);
     XCTAssertTrue([cache diskCacheForType:HJResourceTypeOther].multiProcess);
@@ -1494,6 +1531,15 @@
     XCTAssertEqualObjects([HJResourceCache resourceTypeForFileAtPath:@"/none/a.mov"], HJResourceTypeVideo);
     XCTAssertEqualObjects([HJResourceCache resourceTypeForFileAtPath:@"/none/a.m4a"], HJResourceTypeAudio);
     XCTAssertNil([HJResourceCache resourceTypeForFileAtPath:@"/none/a.unknownext"]);
+}
+
+- (void)testFailedInitDoesNotTouchTheMutex {
+    [self assertFailedInitOf:HJResourceCache.class leavesLockAlone:^id(id cache) {
+        return [(HJResourceCache *)cache initWithPath:@""];
+    }];
+    [self assertFailedInitOf:HJResourceCache.class leavesLockAlone:^id(id cache) {
+        return [(HJResourceCache *)cache initWithPath:@"" multiProcess:YES];
+    }];
 }
 
 @end

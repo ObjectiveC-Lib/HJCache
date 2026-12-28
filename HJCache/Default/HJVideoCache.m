@@ -68,7 +68,6 @@ static id HJVideoUnarchivedExtendedData(NSData *data) {
 
 @interface HJVideoCache ()
 @property (copy, nullable) NSString *path;
-- (void)videoFileRepresentation:(PHAsset *)asset handler:(void (^)(NSURL * _Nullable fileURL))handler;
 - (void)storeAsset:(PHAsset *)video videoData:(nullable NSData *)videoData forKey:(NSString *)key
             ticket:(_HJDiskWriteTicket *)ticket completion:(nullable void(^)(BOOL stored))completion;
 - (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString * _Nullable path, BOOL temporary))handler;
@@ -276,7 +275,7 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 }
 
 /// Exports the asset (per `assetStorage`) and moves the result into the cache. Falls back to the
-/// original file of the asset when it cannot be exported.
+/// original file of the asset (from the same PHImageManager request) when it cannot be exported.
 /// Ends `ticket` with the disk change, whichever way the asset could be stored.
 - (void)storeAsset:(PHAsset *)video videoData:(NSData *)videoData forKey:(NSString *)key
             ticket:(_HJDiskWriteTicket *)ticket completion:(nullable void(^)(BOOL stored))completion {
@@ -284,29 +283,18 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
     HJDiskCache *diskCache = self.diskCache;
     _HJDiskWriteOrder *order = [diskCache _writeOrder];
     [self exportVideo:video handler:^(NSString *exportedPath, BOOL temporary) {
-        // YES unless the change ran and failed: one skipped because a later write replaced it is not a failure
-        if (exportedPath) {
-            __block BOOL ok = YES;
-            [order endWrite:ticket change:^BOOL{
-                // the exported file is registered as is (moved, or the asset's own file cloned): no read back
-                ok = [diskCache _setFileAtPath:exportedPath moveFile:temporary filename:HJVideoFileNameForKey(key) extendedData:extendedData forKey:key];
-                return ok;
-            }];
-            // not moved (a later write won, or the move failed): the temp file is ours to delete
-            if (temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL];
-            HJVideoCacheCallBack(completion, ok);
-            return;
-        }
-        [self videoFileRepresentation:video handler:^(NSURL *fileURL) {
-            // Nothing usable (e.g. the asset is in iCloud and the device offline): nothing changes. The video stored
-            // under the key, or an earlier write still exporting, is kept.
-            __block BOOL ok = fileURL != nil;
-            [order endWrite:ticket change:!fileURL ? nil : ^BOOL{
-                ok = [diskCache _setFileAtPath:fileURL.path moveFile:NO filename:HJVideoFileNameForKey(key) extendedData:extendedData forKey:key];
-                return ok;
-            }];
-            HJVideoCacheCallBack(completion, ok);
+        // Nothing usable (e.g. the asset is in iCloud and the device offline): nothing changes. The video stored
+        // under the key, or an earlier write still exporting, is kept.
+        // YES unless the change ran and failed: one skipped because a later write replaced it is not a failure.
+        __block BOOL ok = exportedPath != nil;
+        [order endWrite:ticket change:!exportedPath ? nil : ^BOOL{
+            // the exported file is registered as is (moved, or the asset's own file cloned): no read back
+            ok = [diskCache _setFileAtPath:exportedPath moveFile:temporary filename:HJVideoFileNameForKey(key) extendedData:extendedData forKey:key];
+            return ok;
         }];
+        // not moved (a later write won, or the move failed): the temp file is ours to delete
+        if (exportedPath && temporary) [[NSFileManager defaultManager] removeItemAtPath:exportedPath error:NULL];
+        HJVideoCacheCallBack(completion, ok);
     }];
 }
 
@@ -367,7 +355,13 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 
 - (void)getVideoDataForKey:(NSString *)key withBlock:(void (^)(NSData *videoData))block {
     key = [key copy];
-    if (!key || !block) return;
+    if (!block) return;
+    if (!key) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            block(nil);
+        });
+        return;
+    }
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *data = [self getVideoDataForKey:key];
@@ -399,31 +393,33 @@ static inline void HJVideoCacheCallBack(void (^completion)(BOOL stored), BOOL st
 
 #pragma mark - Private
 
-- (void)videoFileRepresentation:(PHAsset *)asset handler:(void (^)(NSURL *fileURL))handler {
-    if (!asset) return;
-    
-    [HJVideoCache getVideoWithAsset:asset progressHandler:nil completion:^(AVPlayerItem *playerItem, NSDictionary *info) {
-        NSURL *url = nil;
-        // slow-motion / edited videos are AVComposition, which has no URL
-        if ([playerItem.asset isKindOfClass:[AVURLAsset class]]) {
-            url = ((AVURLAsset *)playerItem.asset).URL;
-            if (!url.isFileURL) url = nil;
-        }
-        if (handler) {
-            handler(url);
-        }
-    }];
-}
-
 /// Exports into a temp file (not into the cache directory, so a half written file is never visible there).
-/// The file to store for the asset, per `assetStorage` (see "Asset to file"). `temporary`: the caller owns it.
+/// The file to store for the asset, per `assetStorage` (see "Asset to file"). When export fails, falls back
+/// to the local file URL of the same `playerItem.asset` without issuing a second PHImageManager request.
+/// `temporary`: the caller owns it.
 /// The preferred file name in the cache is `<key>.mp4` (getFileNameForKey:), whatever the container.
-- (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString *path, BOOL temporary))handler {
-    if (!video) return;
+- (void)exportVideo:(PHAsset *)video handler:(void (^)(NSString * _Nullable path, BOOL temporary))handler {
+    if (!video) {
+        if (handler) handler(nil, NO);
+        return;
+    }
     HJVideoAssetStorage storage = self.assetStorage;
     [HJVideoCache getVideoWithAsset:video progressHandler:nil completion:^(AVPlayerItem *playerItem, NSDictionary *info) {
-        _HJVideoFileForAsset(playerItem.asset, storage, ^(NSString *path, NSString *ext, BOOL temporary) {
-            if (handler) handler(path, temporary);
+        AVAsset *avAsset = playerItem.asset;
+        NSURL *originalURL = nil;
+        // slow-motion / edited videos are AVComposition, which has no URL
+        if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+            NSURL *url = ((AVURLAsset *)avAsset).URL;
+            if (url.isFileURL) originalURL = url;
+        }
+        _HJVideoFileForAsset(avAsset, storage, ^(NSString *path, NSString *ext, BOOL temporary) {
+            if (path) {
+                if (handler) handler(path, temporary);
+            } else if (originalURL) {
+                if (handler) handler(originalURL.path, NO);
+            } else {
+                if (handler) handler(nil, NO);
+            }
         });
     }];
 }
@@ -500,7 +496,8 @@ static AVAssetImageGenerator *HJVideoImageGenerator(AVAsset *asset, CGSize maxim
         return;
     }
     
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+    // Somebody waits for the image: at background priority it may not come for minutes while the cores are busy.
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:nil];
         if (checkExportable && !asset.isExportable) {
             dispatch_async(dispatch_get_main_queue(), ^{

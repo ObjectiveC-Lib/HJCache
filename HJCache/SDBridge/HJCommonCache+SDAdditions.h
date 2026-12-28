@@ -27,6 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 ///   removes an entry it cannot unarchive. Use one cache instance (and path) for SDWebImage only.
 /// - Stores, removals and clears run in the order they were called, on one queue per instance; completion blocks
 ///   run on the main queue. A cancelled asynchronous query reports (nil, nil, SDImageCacheTypeNone) once, on the main queue.
+/// - When a clear of the disk alone fails (no permission to delete the database), the images in memory from before it go
+///   too, so that memory and disk do not differ.
 /// - The disk limits are HJDiskCache's (`diskCache.costLimit`, `ageLimit`...), counted from the last access,
 ///   not SDImageCacheConfig's; `shouldCacheImagesInMemory` and other SDImageCacheConfig options are not read.
 /// - An app and its extensions can share the images: each creates the cache with `multiProcess` YES, on one directory in

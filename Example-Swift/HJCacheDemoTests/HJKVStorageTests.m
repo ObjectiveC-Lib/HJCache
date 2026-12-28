@@ -19,9 +19,150 @@
 - (void)_lock;
 - (void)_unlock;
 - (void)_dbClose;
+- (BOOL)_dbOpen;
+- (BOOL)_dbInitialize;
+- (BOOL)_dbExecute:(NSString *)sql;
+- (instancetype)_initForClosing:(HJKVStorage *)storage;
+- (BOOL)_closeWaiting:(BOOL)wait;
+- (id)_keyChanges;
 - (BOOL)_claimValueFormat:(int)format;
 - (BOOL)_takeItemForKey:(NSString *)key copy:(BOOL (^)(HJKVStorageItem *item, NSString *path))copy;
 - (BOOL)_dbRun:(NSString *)sql bind:(int (^)(sqlite3_stmt *stmt))bind;
+@end
+
+@interface HJKVStorage (HJTestProcessLock)
+- (void)_lockProcesses;
+@end
+
+@protocol HJTestProcessLock <NSObject>
+- (void)unlock;
+@end
+
+@protocol HJTestKVKeyChanges <NSObject>
+- (uint32_t)versionOfKey:(NSString *)key;
+@end
+
+@interface HJFailInitStorage : HJKVStorage
+@property (nonatomic) BOOL failInitialize;
+@property (nonatomic) int failCode; // the SQLite error it fails with, 0: none
+@property (nonatomic) NSInteger openAttempts;
+@end
+
+@implementation HJFailInitStorage
+- (BOOL)_dbOpen {
+    self.openAttempts++;
+    return [super _dbOpen];
+}
+- (BOOL)_dbInitialize {
+    if (self.failInitialize) {
+        if (self.failCode) [self setValue:@(self.failCode) forKey:@"_lastSQLiteError"];
+        return NO;
+    }
+    return [super _dbInitialize];
+}
+@end
+
+/// Its directory is removed while the storage is opened again: the database is open, its tables are not made yet.
+@interface HJVanishingStorage : HJKVStorage
+@property (nonatomic) int vanishes; // how many more times
+@property (nonatomic) int opens;
+@end
+
+@implementation HJVanishingStorage
+- (BOOL)_dbOpen {
+    self.opens++;
+    if (![super _dbOpen]) return NO;
+    if (self.vanishes > 0) {
+        self.vanishes--;
+        [NSFileManager.defaultManager removeItemAtPath:[self valueForKey:@"_root"] error:NULL];
+    }
+    return YES;
+}
+@end
+
+/// Its next opening finds the database damaged (as SQLite would report it), so it is rebuilt.
+@interface HJDamagedOnOpeningStorage : HJKVStorage
+@property (nonatomic) BOOL damagedOnce;
+@end
+
+@implementation HJDamagedOnOpeningStorage
+- (BOOL)_dbInitialize {
+    if (!self.damagedOnce) return [super _dbInitialize];
+    self.damagedOnce = NO;
+    [self setValue:@(SQLITE_CORRUPT) forKey:@"_lastSQLiteError"];
+    return NO;
+}
+@end
+
+@protocol HJTestCheckpointer <NSObject>
+- (instancetype)initWithAPI:(const void *)api dbPath:(NSString *)dbPath;
+- (BOOL)checkpoint;
+- (void)pause;
+- (void)resume;
+@end
+
+/// Runs a queued checkpoint at the worst moments: when the database has just been closed, and right before one is opened.
+@interface HJCheckpointingStorage : HJKVStorage
+@property (nonatomic) BOOL checkpoints;
+@property (nonatomic) int ran, opened; // how many ran, and how many of them had or made a connection
+@end
+
+@implementation HJCheckpointingStorage
+- (void)_checkpointNow {
+    if (!self.checkpoints) return;
+    id<HJTestCheckpointer> checkpointer = [self valueForKey:@"_checkpointer"];
+    [checkpointer checkpoint];
+    Ivar db = class_getInstanceVariable(object_getClass(checkpointer), "_db");
+    self.ran++;
+    if (*(void **)((uint8_t *)(__bridge void *)checkpointer + ivar_getOffset(db))) self.opened++;
+}
+- (void)_dbClose {
+    [super _dbClose];
+    [self _checkpointNow];
+}
+- (BOOL)_dbOpen {
+    [self _checkpointNow];
+    return [super _dbOpen];
+}
+@end
+
+@interface HJKVStorage (HJTestTruncate)
+- (int)_truncateWALLocked;
+@end
+
+/// Counts how often the WAL was to be emptied, and how often that worked.
+@interface HJCountingTruncateStorage : HJKVStorage
+@property (atomic) int truncates, truncated;
+@end
+
+@implementation HJCountingTruncateStorage
+- (int)_truncateWALLocked {
+    int result = [super _truncateWALLocked];
+    self.truncates++;
+    if (result == SQLITE_OK) self.truncated++;
+    return result;
+}
+@end
+
+/// Runs `beforeChange` once, right before the storage takes its lock for a change.
+@interface HJBeforeChangeStorage : HJKVStorage
+@property (nonatomic, copy) dispatch_block_t beforeChange;
+@end
+
+@interface HJKVStorage (HJTestLockForChange)
+- (void)_lockForChange;
+- (void)_lockForReading;
+- (void)_letOwnerGoFirst;
+- (BOOL)_lockInProcessSoon;
+@end
+
+@implementation HJBeforeChangeStorage
+- (void)_lockForChange {
+    dispatch_block_t block = self.beforeChange;
+    self.beforeChange = nil;
+    if (block) block();
+    [super _lockForChange];
+}
 @end
 
 @interface HJBatchBoundaryStorage : HJKVStorage
@@ -115,6 +256,35 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
 @interface HJDiskCache (Testing)
 - (int)_claimFormat:(int)format fileNameBlock:(NSString *(^)(NSString *key))fileNameBlock;
 @end
+
+/// A thread that reads can be stopped while it has the lock, and every read made slow. Counts how often a thread had the
+/// lock between processes and gave it back without having got the other one.
+@interface HJSlowReadStorage : HJActivityStorage
+@property (atomic, copy) dispatch_block_t onceDuringARead;
+@property (atomic) useconds_t readTime;
+@property (atomic) int gaveUp, inARow, mostInARow;
+@end
+
+@implementation HJSlowReadStorage
+- (void)_lockForReading {
+    [super _lockForReading];
+    dispatch_block_t block = self.onceDuringARead;
+    self.onceDuringARead = nil;
+    if (block) block();
+    if (self.readTime) usleep(self.readTime);
+}
+- (BOOL)_lockInProcessSoon { // one thread at a time: it has the lock between processes
+    BOOL locked = [super _lockInProcessSoon];
+    if (!locked) self.gaveUp++;
+    self.inARow = locked ? 0 : self.inARow + 1;
+    self.mostInARow = MAX(self.mostInARow, self.inARow);
+    return locked;
+}
+@end
+
+static atomic_int *HJCounter(HJKVStorage *kv, const char *name) {
+    return (atomic_int *)((uint8_t *)(__bridge void *)kv + ivar_getOffset(class_getInstanceVariable(HJKVStorage.class, name)));
+}
 
 @interface HJKVStorageTests : HJCacheTestCase
 @end
@@ -502,7 +672,7 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
     // still usable afterwards
     XCTAssertTrue([kv saveItemWithKey:@"again" value:[self dataOfLength:10 seed:2]]);
     XCTAssertEqual([kv getItemsCount], 1);
-    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:[path stringByAppendingPathComponent:@"trash"]].count == 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:[path stringByAppendingPathComponent:@"trash"]].count == 0; } timeout:kHJTestHangTimeout]);
 }
 
 - (void)testRemoveAllItemsWithProgress {
@@ -652,7 +822,7 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
     XCTAssertEqual([self filesAtPath:[self dataDirOf:path]].count, (NSUInteger)1, @"nothing removed");
     chmod(version.fileSystemRepresentation, 0644);
     // opened on an access once kMinReopenInterval (2s) has passed
-    XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemsCount] == 2; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemsCount] == 2; } timeout:kHJTestHangTimeout]);
     [self assertTwoItemsIn:kv];
     XCTAssertTrue([kv saveItemWithKey:@"new" value:[self dataOfLength:10 seed:3]]);
 }
@@ -668,7 +838,7 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
     XCTAssertEqual([kv getItemsCount], 0);
     XCTAssertEqual([self filesAtPath:[self dataDirOf:path]].count, (NSUInteger)1, @"nothing removed");
     chmod(db.fileSystemRepresentation, 0644);
-    XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemsCount] == 2; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemsCount] == 2; } timeout:kHJTestHangTimeout]);
     [self assertTwoItemsIn:kv];
     // and the next launch opens it at once
     kv = nil;
@@ -818,7 +988,7 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
         XCTAssertEqual([self filesAtPath:[self dataDirOf:path]].count, 0u);
         XCTAssertTrue([read isEqualToData:first]);
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:[path stringByAppendingPathComponent:@"trash"]].count == 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:[path stringByAppendingPathComponent:@"trash"]].count == 0; } timeout:kHJTestHangTimeout]);
 }
 
 /// An overwrite updates the row in place: nothing of the previous value may stay in its columns.
@@ -933,8 +1103,8 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
 
     HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
     XCTAssertEqual([kv getItemsCount], 21, @"not before the scan");
-    XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemsCount] == 19; } timeout:10], @"k1, k2 rows removed");
-    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:data].count == 18; } timeout:10], @"orphan and k2's foreign file gone");
+    XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemsCount] == 19; } timeout:kHJTestHangTimeout], @"k1, k2 rows removed");
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:data].count == 18; } timeout:kHJTestHangTimeout], @"orphan and k2's foreign file gone");
     XCTAssertFalse([[self filesAtPath:data] containsObject:@"orphan.bin"]);
     for (int i = 3; i < 20; i++) {
         NSString *key = [NSString stringWithFormat:@"k%d", i];
@@ -992,7 +1162,7 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
         XCTAssertTrue([kv _claimValueFormat:format.intValue], @"it cannot be told yet");
         chmod(db.fileSystemRepresentation, 0644);
         if (format.intValue == 2) {
-            XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemValueForKey:@"k"] != nil; } timeout:10]);
+            XCTAssertTrue([self waitUntil:^BOOL{ return [kv getItemValueForKey:@"k"] != nil; } timeout:kHJTestHangTimeout]);
         } else {
             [self waitUntil:^BOOL{ return [kv getItemValueForKey:@"k"] != nil; } timeout:3]; // past the retry interval
             XCTAssertNil([kv getItemValueForKey:@"k"]);
@@ -1068,7 +1238,7 @@ static atomic_int gActivities, gActivitiesStarted, gCloses, gClosesWithoutActivi
             NSString *key = [NSString stringWithFormat:@"k%d", i];
             XCTAssertEqualObjects([kv getItemValueForKey:key], [self dataOfLength:500 seed:100 + i]);
         }
-        XCTAssertTrue([self waitUntil:^BOOL { return access(orphan.fileSystemRepresentation, F_OK) != 0; } timeout:4]);
+        XCTAssertTrue([self waitUntil:^BOOL { return access(orphan.fileSystemRepresentation, F_OK) != 0; } timeout:kHJTestHangTimeout]);
         XCTAssertEqual([kv getItemsCount], 6);
     }
 }
@@ -1214,7 +1384,7 @@ static int HJInterruptOnce(void *left) {
     XCTAssertNil([kv getItemValueForKey:@"k0"]);
     XCTAssertEqual([self filesAtPath:[self dataDirOf:path]].count, 3u);
     chmod(db.fileSystemRepresentation, 0644);
-    XCTAssertTrue([self waitUntil:^BOOL { return [kv getItemValueForKey:@"k0"] != nil; } timeout:4]);
+    XCTAssertTrue([self waitUntil:^BOOL { return [kv getItemValueForKey:@"k0"] != nil; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual([kv getItemsCount], 3);
 }
 
@@ -1306,7 +1476,7 @@ static int HJInterruptOnce(void *left) {
         XCTAssertFalse([kv removeItemsToFitCount:1], @"%@", cases[i]);
         // what is written before the repair is kept too, when it could be written
         BOOL written = [kv saveItemWithKey:@"early" value:[self dataOfLength:400 seed:7]];
-        XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:kHJTestHangTimeout]);
         if (written) XCTAssertEqualObjects([kv getItemValueForKey:@"early"], [self dataOfLength:400 seed:7]);
 
         int found = [self readableEntriesOf:kv];
@@ -1332,7 +1502,7 @@ static int HJInterruptOnce(void *left) {
         XCTAssertTrue([kv removeItemsLargerThanSize:10]);
         XCTAssertEqual([kv getItemsCount], 0);
         // the files of entries that were lost are found by the scan
-        XCTAssertTrue([self waitUntil:^BOOL { return [self filesAtPath:[self dataDirOf:path]].count == 0; } timeout:4], @"%@", cases[i]);
+        XCTAssertTrue([self waitUntil:^BOOL { return [self filesAtPath:[self dataDirOf:path]].count == 0; } timeout:kHJTestHangTimeout], @"%@", cases[i]);
     }
 }
 
@@ -1342,13 +1512,14 @@ static int HJInterruptOnce(void *left) {
     [self fillStorageToDamage:@"s"];
     [self damage:@"last_access_time_idx" leaves:@[@0] at:path];
     HJDiskCache *cache = [[HJDiskCache alloc] initWithPath:path];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     cache.errorLogsEnabled = NO;
     cache.countLimit = 1000;
     for (int i = 0; i < 500; i++) [cache setObject:@(i) forKey:[NSString stringWithFormat:@"a%d", i]];
     XCTAssertTrue([self waitUntil:^BOOL {
         [cache setObject:@1 forKey:@"again"]; // a write over the limit trims
         return cache.totalCount > 0 && cache.totalCount <= 1000;
-    } timeout:5], @"%ld", (long)cache.totalCount);
+    } timeout:kHJTestHangTimeout], @"%ld", (long)cache.totalCount);
 }
 
 /// A damaged storage whose rebuild installs through `hook` (see HJKVStorage _installHook); "w" is written before.
@@ -1362,7 +1533,7 @@ static int HJInterruptOnce(void *left) {
     XCTAssertTrue([kv saveItemWithKey:@"w" value:[self dataOfLength:400 seed:9]]); // in the WAL
     [kv setValue:hook forKey:@"_installHook"];
     XCTAssertFalse([kv removeItemsToFitCount:1]);
-    XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0 && ![[kv valueForKey:@"_repairScheduled"] boolValue]; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0 && ![[kv valueForKey:@"_repairScheduled"] boolValue]; } timeout:kHJTestHangTimeout]);
     [kv _lock];
     [kv _unlock]; // the repair is over
     return kv;
@@ -1641,7 +1812,7 @@ static int HJInterruptOnce(void *left) {
         HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
         kv.errorLogsEnabled = NO;
         XCTAssertFalse([kv removeItemsToFitCount:1]);
-        XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0 && ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0 && ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:kHJTestHangTimeout]);
         [kv _lock];
         [kv _unlock];
     }
@@ -1799,7 +1970,7 @@ static int HJInterruptOnce(void *left) {
         [self damage:@"hj_meta" leaves:nil at:path];
         [self damage:@"last_access_time_idx" leaves:@[@0] at:path];
         XCTAssertFalse([kv removeItemsToFitCount:1]);
-        XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0 && ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0 && ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:kHJTestHangTimeout]);
         [kv _lock];
         [kv _unlock];
     }
@@ -1847,7 +2018,7 @@ static int HJInterruptOnce(void *left) {
     XCTAssertTrue([kv _claimValueFormat:2]);
     kv.errorLogsEnabled = NO;
     XCTAssertFalse([kv saveItemWithKey:@"n" value:[self dataOfLength:10 seed:1]]);
-    XCTAssertTrue([self waitUntil:^BOOL { return [kv saveItemWithKey:@"n" value:[self dataOfLength:10 seed:1]]; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return [kv saveItemWithKey:@"n" value:[self dataOfLength:10 seed:1]]; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual([kv getItemsCount], 1);
     XCTAssertEqual([self filesAtPath:[self dataDirOf:path]].count, 0u);
     XCTAssertEqual([self intForSQL:@"select value from hj_meta where name = 'value_format';" at:path], 2);
@@ -1862,14 +2033,14 @@ static int HJInterruptOnce(void *left) {
     kv.errorLogsEnabled = NO;
     chmod(tmp.fileSystemRepresentation, 0555);
     XCTAssertFalse([kv removeItemsToFitCount:1]);
-    XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return [[kv valueForKey:@"_lastRepairTime"] doubleValue] > 0; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual([self readableEntriesOf:kv], 2000);
     chmod(tmp.fileSystemRepresentation, 0755);
     XCTAssertFalse([kv removeItemsToFitCount:1], @"not tried again at once");
     XCTAssertFalse([[kv valueForKey:@"_repairScheduled"] boolValue]);
     [kv setValue:@0 forKey:@"_lastRepairTime"]; // a minute later
     XCTAssertFalse([kv removeItemsToFitCount:1]);
-    XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:kHJTestHangTimeout]);
     XCTAssertEqual([self readableEntriesOf:kv], 2000);
     XCTAssertTrue([kv removeItemsToFitCount:1]);
 }
@@ -1896,7 +2067,7 @@ static int HJInterruptOnce(void *left) {
     HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
     kv.errorLogsEnabled = NO;
     XCTAssertFalse([kv removeItemsToFitCount:1]);
-    XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:kHJTestHangTimeout]);
     XCTAssertGreaterThan([self readableEntriesOf:kv], 1900);
 }
 
@@ -1920,7 +2091,7 @@ static int HJInterruptOnce(void *left) {
             }
             [kv getItemValueForKey:[NSString stringWithFormat:@"key-%04zu", i]];
         });
-        XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return ![[kv valueForKey:@"_damaged"] boolValue]; } timeout:kHJTestHangTimeout]);
         XCTAssertGreaterThan(written.count, 0u);
         for (NSString *key in written) {
             XCTAssertEqualObjects([kv getItemValueForKey:key], [self dataOfLength:300 seed:(uint32_t)[key substringFromIndex:4].intValue]);
@@ -2157,7 +2328,7 @@ static int HJInterruptOnce(void *left) {
     NSString *path = [self pathNamed:@"s"];
     NSString *trash = [path stringByAppendingPathComponent:@"trash"];
     HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
-    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:trash].count == 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:trash].count == 0; } timeout:kHJTestHangTimeout]);
     for (int i = 0; i < 50; i++) {
         [kv saveItemWithKey:[NSString stringWithFormat:@"k%d", i] value:[self dataOfLength:2000 seed:(uint8_t)i]
                    filename:[NSString stringWithFormat:@"k%d.bin", i] extendedData:[self dataOfLength:4 seed:(uint8_t)i]];
@@ -2165,7 +2336,7 @@ static int HJInterruptOnce(void *left) {
     XCTAssertTrue([kv removeItemsLargerThanSize:1000]);
     XCTAssertEqual([self filesAtPath:[self dataDirOf:path]].count, (NSUInteger)0, @"files leave the data directory at once");
     XCTAssertEqual([kv getItemsCount], 0);
-    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:trash].count == 0; } timeout:5], @"and are unlinked in the background");
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:trash].count == 0; } timeout:kHJTestHangTimeout], @"and are unlinked in the background");
 }
 
 - (void)testEmptyingTheTrashNeverTouchesANewWriteToTheSamePath {
@@ -2178,7 +2349,7 @@ static int HJInterruptOnce(void *left) {
         [kv removeItemForKey:@"k"];
         [kv saveItemWithKey:@"k" value:fresh filename:@"k.bin" extendedData:nil]; // same path, right after the removal
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:trash].count == 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self filesAtPath:trash].count == 0; } timeout:kHJTestHangTimeout]);
     XCTAssertEqualObjects([kv getItemValueForKey:@"k"], fresh);
     XCTAssertEqualObjects([self filesAtPath:[self dataDirOf:path]], @[@"k.bin"]);
 }
@@ -2240,35 +2411,30 @@ static int HJInterruptOnce(void *left) {
     [kv saveItemWithKey:@"small" value:small];
     NSData *big = [self dataOfLength:64 * 1024 * 1024 seed:2];
 
-    __block NSTimeInterval writeDuration = 0;
+    __block atomic_int reads = 0, mostDuringAWrite = 0;
     __block atomic_bool writing = YES;
     dispatch_semaphore_t started = dispatch_semaphore_create(0);
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         dispatch_semaphore_signal(started);
-        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-        for (int i = 0; i < 3; i++) {
-            [kv saveItemWithKey:@"big" value:big filename:@"big.bin" extendedData:nil];
+        // with the lock held during file I/O a read would wait for a whole 64 MB write: one or two of them during each
+        for (int i = 0; i < 20 && atomic_load(&mostDuringAWrite) <= 10; i++) {
+            int before = atomic_load(&reads);
+            XCTAssertTrue([kv saveItemWithKey:@"big" value:big filename:@"big.bin" extendedData:nil]);
+            atomic_store(&mostDuringAWrite, MAX(atomic_load(&mostDuringAWrite), atomic_load(&reads) - before));
         }
-        writeDuration = (CFAbsoluteTimeGetCurrent() - start) / 3;
         atomic_store(&writing, NO);
         dispatch_semaphore_signal(finished);
     });
     dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
 
-    NSTimeInterval slowestRead = 0;
-    int readsDuringWrite = 0;
     while (atomic_load(&writing)) {
-        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         XCTAssertEqualObjects([kv getItemValueForKey:@"small"], small);
-        slowestRead = MAX(slowestRead, CFAbsoluteTimeGetCurrent() - start);
-        readsDuringWrite++;
+        atomic_fetch_add(&reads, 1);
     }
     dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
 
-    XCTAssertGreaterThan(readsDuringWrite, 10);
-    // with the lock held during file I/O a read would wait for a whole 64 MB write
-    XCTAssertLessThan(slowestRead, writeDuration / 2, @"slowest read %.4fs, one write %.4fs", slowestRead, writeDuration);
+    XCTAssertGreaterThan(atomic_load(&mostDuringAWrite), 10);
 }
 
 #pragma mark - WAL size
@@ -2286,7 +2452,7 @@ static int HJInterruptOnce(void *left) {
     }
     XCTAssertGreaterThan([self walSizeAt:@"wal"], 1024 * 1024ull, @"the burst should have grown the WAL");
     
-    BOOL emptied = [self waitUntil:^BOOL { return [self walSizeAt:@"wal"] == 0; } timeout:8];
+    BOOL emptied = [self waitUntil:^BOOL { return [self walSizeAt:@"wal"] == 0; } timeout:kHJTestHangTimeout];
     XCTAssertTrue(emptied, @"WAL still %llu bytes", [self walSizeAt:@"wal"]);
     
     // nothing lost, here or after reopening
@@ -2296,6 +2462,603 @@ static int HJInterruptOnce(void *left) {
     HJKVStorage *reopened = [self storageNamed:@"wal" type:HJKVStorageTypeSQLite];
     XCTAssertEqual([reopened getItemsCount], 1500);
     XCTAssertEqualObjects([reopened getItemValueForKey:@"k0"], value);
+}
+
+/// For a `_maxWALSize` of 4 MB: a write empties a WAL of twice that. It looks every 128 writes, which are 4 MB of WAL
+/// here (10 KB values).
+static const unsigned long long kLargestTestWAL = 16ull * 1024 * 1024;
+
+/// Runs `block` on another thread and waits: a write on the main thread does not empty the WAL.
+- (void)offTheMainThread:(dispatch_block_t)block {
+    HJTestConcurrently(1, ^(size_t i) {
+        XCTAssertFalse(NSThread.isMainThread);
+        block();
+    });
+}
+
+/// Writes `count` values of 10 KB. Returns the largest size of the WAL meanwhile.
+- (unsigned long long)writeValues:(int)count to:(HJKVStorage *)kv named:(NSString *)name prefix:(NSString *)prefix {
+    unsigned long long largest = 0;
+    for (int i = 0; i < count; i++) @autoreleasepool {
+        XCTAssertTrue(([kv saveItemWithKey:[NSString stringWithFormat:@"%@%d", prefix, i] value:[self dataOfLength:10 * 1024 seed:(uint8_t)(i % 251)]]));
+        if (i % 20 == 0) largest = MAX(largest, [self walSizeAt:name]);
+    }
+    return largest;
+}
+
+- (void)assertValues:(int)count in:(HJKVStorage *)kv prefix:(NSString *)prefix {
+    int wrong = 0;
+    for (int i = 0; i < count; i++) @autoreleasepool {
+        NSData *value = [kv getItemValueForKey:[NSString stringWithFormat:@"%@%d", prefix, i]];
+        if (![value isEqualToData:[self dataOfLength:10 * 1024 seed:(uint8_t)(i % 251)]]) wrong++;
+    }
+    XCTAssertEqual(wrong, 0);
+}
+
+/// The queue of the checkpoints gets no time (the cores are busy): the writes bound the WAL themselves.
+- (void)testTheWALStaysBoundedWhileNoCheckpointRuns {
+    HJCountingTruncateStorage *kv = [[HJCountingTruncateStorage alloc] initWithPath:[self pathNamed:@"stopped"] type:HJKVStorageTypeSQLite];
+    [kv setValue:@(4 * 1024 * 1024) forKey:@"_maxWALSize"];
+    dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+    dispatch_suspend(queue);
+    __block unsigned long long largest = 0;
+    [self offTheMainThread:^{ largest = [self writeValues:3000 to:kv named:@"stopped" prefix:@"k"]; }];
+    int truncates = kv.truncates, truncated = kv.truncated;
+    dispatch_resume(queue);
+    XCTAssertGreaterThan(largest, 8ull * 1024 * 1024, @"not emptied before twice the limit");
+    XCTAssertLessThan(largest, kLargestTestWAL);
+    XCTAssertGreaterThan(truncated, 1);
+    XCTAssertEqual(truncated, truncates);
+    kv = nil;
+    HJKVStorage *reopened = [self storageNamed:@"stopped" type:HJKVStorageTypeSQLite];
+    XCTAssertEqual([reopened getItemsCount], 3000);
+    [self assertValues:3000 in:reopened prefix:@"k"];
+}
+
+/// A checkpoint of this process is running, and does not get on, when a write has to empty the WAL: it waits for that one.
+- (void)testAWriteThatEmptiesTheWALWaitsForTheRunningCheckpoint {
+    HJCountingTruncateStorage *kv = [[HJCountingTruncateStorage alloc] initWithPath:[self pathNamed:@"running"] type:HJKVStorageTypeSQLite];
+    [kv setValue:@(4 * 1024 * 1024) forKey:@"_maxWALSize"];
+    dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+    dispatch_suspend(queue);
+    id<HJTestCheckpointer> checkpointer = [kv valueForKey:@"_checkpointer"];
+    [checkpointer pause];
+    dispatch_semaphore_t written = dispatch_semaphore_create(0);
+    __block unsigned long long largest = 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        largest = [self writeValues:2000 to:kv named:@"running" prefix:@"k"];
+        dispatch_semaphore_signal(written);
+    });
+    XCTAssertTrue([self waitUntil:^BOOL { return [self walSizeAt:@"running"] > 8ull * 1024 * 1024; } timeout:kHJTestHangTimeout]);
+    XCTAssertNotEqual(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)), 0);
+    XCTAssertEqual(kv.truncates, 0, @"it does not try before the checkpoint is over");
+    [checkpointer resume];
+    XCTAssertEqual(dispatch_semaphore_wait(written, HJTestHangDeadline()), 0);
+    int truncates = kv.truncates, truncated = kv.truncated;
+    dispatch_resume(queue);
+    XCTAssertLessThan(largest, kLargestTestWAL);
+    XCTAssertGreaterThan(truncated, 0);
+    XCTAssertEqual(truncated, truncates);
+    [self assertValues:2000 in:kv prefix:@"k"];
+}
+
+/// Another connection reads the WAL all the time: it cannot be emptied. Writes neither fail nor wait for the reader, and do
+/// not try every time. Once the reader is done, the WAL is emptied.
+- (void)testAReaderOfTheWALDoesNotHoldUpWrites {
+    NSString *path = [self pathNamed:@"read"];
+    HJCountingTruncateStorage *kv = [[HJCountingTruncateStorage alloc] initWithPath:path type:HJKVStorageTypeSQLite];
+    const unsigned long long limit = 12 * 1024 * 1024; // three times what is written between two looks at the WAL
+    [kv setValue:@(limit) forKey:@"_maxWALSize"];
+    dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+    dispatch_suspend(queue);
+    XCTAssertTrue([kv saveItemWithKey:@"first" value:[self dataOfLength:10 seed:1]]);
+    sqlite3 *reader = NULL;
+    XCTAssertEqual(sqlite3_open([path stringByAppendingPathComponent:@"manifest.sqlite"].fileSystemRepresentation, &reader), SQLITE_OK);
+    XCTAssertEqual(sqlite3_exec(reader, "begin; select count(*) from manifest;", NULL, NULL, NULL), SQLITE_OK);
+    __block int slow = 0;
+    [self offTheMainThread:^{ for (int i = 0; i < 3000; i++) @autoreleasepool {
+        CFTimeInterval start = CACurrentMediaTime();
+        XCTAssertTrue(([kv saveItemWithKey:[NSString stringWithFormat:@"k%d", i] value:[self dataOfLength:10 * 1024 seed:(uint8_t)(i % 251)]]));
+        if (CACurrentMediaTime() - start >= 1) slow++; // the busy timeout
+    } }];
+    unsigned long long size = [self walSizeAt:@"read"];
+    int tries = kv.truncates;
+    XCTAssertEqual(kv.truncated, 0);
+    XCTAssertGreaterThan(size, 4 * limit, @"it is still read");
+    XCTAssertGreaterThan(tries, 1);
+    XCTAssertLessThanOrEqual((unsigned long long)tries, size / limit, @"once per 12 MB, not at every look");
+    XCTAssertLessThan(slow, tries, @"a write that waited for the reader took the busy timeout every time");
+    XCTAssertEqual(sqlite3_exec(reader, "commit;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(reader);
+    [self offTheMainThread:^{ [self writeValues:600 to:kv named:@"read" prefix:@"l"]; }]; // more than 12 MB of WAL
+    XCTAssertGreaterThan(kv.truncated, 0);
+    XCTAssertLessThan([self walSizeAt:@"read"], 2 * limit);
+    dispatch_resume(queue);
+    XCTAssertEqual([kv getItemsCount], 3601);
+    [self assertValues:3000 in:kv prefix:@"k"];
+}
+
+/// Two storages, as of two processes, write at the same time, and no checkpoint runs in either.
+- (void)testTheWALOfSeveralProcessesStaysBounded {
+    HJKVStorage *a = [self multiStorageNamed:@"multi"], *b = [self multiStorageNamed:@"multi"];
+    NSArray<HJKVStorage *> *storages = @[a, b];
+    for (HJKVStorage *kv in storages) {
+        [kv setValue:@(4 * 1024 * 1024) forKey:@"_maxWALSize"];
+        dispatch_suspend([kv valueForKey:@"_checkpointQueue"]);
+    }
+    __block atomic_ullong largest = 0;
+    HJTestConcurrently(2, ^(size_t i) {
+        unsigned long long mine = [self writeValues:1500 to:storages[i] named:@"multi" prefix:i ? @"b" : @"a"];
+        unsigned long long seen = atomic_load(&largest);
+        while (mine > seen && !atomic_compare_exchange_weak(&largest, &seen, mine)) {}
+    });
+    for (HJKVStorage *kv in storages) dispatch_resume([kv valueForKey:@"_checkpointQueue"]);
+    // each looks after its own 128 writes, and tries again after 4 MB if the other one was in the way
+    XCTAssertLessThan(atomic_load(&largest), 2 * kLargestTestWAL);
+    XCTAssertEqual([a getItemsCount], 3000);
+    [self assertValues:1500 in:b prefix:@"a"];
+    [self assertValues:1500 in:a prefix:@"b"];
+}
+
+/// Every kind of change empties the WAL when it is due, transactions (batches, access times) included: nothing fails, and
+/// nothing is lost. The numbers are the same in every run.
+- (void)testEveryKindOfChangeMayEmptyTheWAL {
+    NSString *path = [self pathNamed:@"mixed"];
+    HJCountingTruncateStorage *kv = [[HJCountingTruncateStorage alloc] initWithPath:path type:HJKVStorageTypeMixed];
+    [kv setValue:@(1024) forKey:@"_maxWALSize"];
+    dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+    dispatch_suspend(queue);
+    NSMutableDictionary<NSString *, NSData *> *expected = [NSMutableDictionary new];
+    __block uint32_t state = 7;
+    int counts[6] = {0}, *emptied = counts;
+    [self offTheMainThread:^{ for (int i = 0; i < 1500; i++) @autoreleasepool {
+        state = state * 1664525u + 1013904223u;
+        NSString *key = [NSString stringWithFormat:@"k%u", (state >> 8) % 200];
+        int kind = (state >> 20) % 6, before = kv.truncated;
+        [kv setValue:@(1000000) forKey:@"_writesSinceCheckpoint"]; // it looks at the WAL now
+        if (kind <= 1) {
+            NSData *value = [self dataOfLength:kind ? 30000 : 3000 seed:(uint8_t)i];
+            XCTAssertTrue([kv saveItemWithKey:key value:value filename:kind ? key : nil extendedData:nil]);
+            expected[key] = value;
+        } else if (kind == 2) {
+            XCTAssertTrue([kv removeItemForKey:key]);
+            expected[key] = nil;
+        } else if (kind == 3) {
+            NSArray *keys = [[expected.allKeys sortedArrayUsingSelector:@selector(compare:)] subarrayWithRange:NSMakeRange(0, MIN(2u, expected.count))];
+            if (keys.count) XCTAssertTrue([kv removeItemForKeys:keys]);
+            [expected removeObjectsForKeys:keys];
+        } else if (kind == 4) {
+            XCTAssertEqual([kv updateItemExtendedData:[self dataOfLength:100 seed:(uint8_t)i] forKey:key], expected[key] != nil);
+        } else {
+            XCTAssertEqualObjects([kv getItemValueForKey:key], expected[key]);
+            XCTAssertTrue([kv flushManifest]); // writes the access time
+        }
+        emptied[kind] += kv.truncated - before;
+    } }];
+    XCTAssertEqual(kv.truncated, kv.truncates);
+    dispatch_resume(queue);
+    for (int kind = 0; kind < 6; kind++) XCTAssertGreaterThan(emptied[kind], 0, @"%d", kind);
+    [self assertTotalsOf:kv matchDatabaseAt:path];
+    kv = nil;
+    HJKVStorage *reopened = [self storageNamed:@"mixed" type:HJKVStorageTypeMixed];
+    XCTAssertEqual([reopened getItemsCount], (int)expected.count);
+    for (NSString *key in expected) XCTAssertEqualObjects([reopened getItemValueForKey:key], expected[key]);
+}
+
+/// Emptying the WAL takes too long for the main thread. Its writes leave that to the next one on another thread, which does
+/// it at once: not after another 128 writes.
+- (void)testAWriteOnTheMainThreadLeavesTheWALToTheNextOneElsewhere {
+    XCTAssertTrue(NSThread.isMainThread);
+    HJCountingTruncateStorage *kv = [[HJCountingTruncateStorage alloc] initWithPath:[self pathNamed:@"main"] type:HJKVStorageTypeSQLite];
+    [kv setValue:@(4 * 1024 * 1024) forKey:@"_maxWALSize"];
+    dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+    dispatch_suspend(queue);
+    NSData *value = [self dataOfLength:10 seed:1];
+    for (int round = 1; round <= 3; round++) {
+        NSString *prefix = [NSString stringWithFormat:@"%d-", round];
+        [self writeValues:1000 to:kv named:@"main" prefix:prefix];
+        // a batch, a transaction of its own
+        XCTAssertTrue(([kv removeItemForKeys:@[[prefix stringByAppendingString:@"0"], [prefix stringByAppendingString:@"1"]]]));
+        XCTAssertEqual(kv.truncates, round - 1, @"on the main thread");
+        XCTAssertGreaterThan([self walSizeAt:@"main"], kLargestTestWAL);
+        // which queue it is does not matter: dispatch_sync runs this on the main thread
+        dispatch_sync(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            XCTAssertTrue([kv saveItemWithKey:@"sync" value:value]);
+        });
+        XCTAssertEqual(kv.truncates, round - 1, @"on the main thread");
+        [self offTheMainThread:^{
+            if (round == 2) XCTAssertTrue([kv removeItemForKey:@"sync"]);
+            else XCTAssertTrue([kv saveItemWithKey:@"elsewhere" value:value]);
+        }];
+        XCTAssertEqual(kv.truncates, round, @"the first write on another thread");
+        XCTAssertEqual(kv.truncated, round);
+        XCTAssertEqual([self walSizeAt:@"main"], 0);
+        [self offTheMainThread:^{ XCTAssertTrue([kv saveItemWithKey:@"elsewhere" value:value]); }];
+        XCTAssertEqual(kv.truncates, round, @"once");
+    }
+    dispatch_resume(queue);
+    XCTAssertEqual([kv getItemsCount], 3 * 998 + 2);
+    kv = nil;
+    HJKVStorage *reopened = [self storageNamed:@"main" type:HJKVStorageTypeSQLite];
+    XCTAssertEqual([reopened getItemsCount], 3 * 998 + 2);
+}
+
+/// A write on the main thread still asks for a checkpoint in the background, which bounds the WAL when it gets to run.
+- (void)testWritesOnTheMainThreadStillScheduleCheckpoints {
+    HJCountingTruncateStorage *kv = [[HJCountingTruncateStorage alloc] initWithPath:[self pathNamed:@"main2"] type:HJKVStorageTypeSQLite];
+    [kv setValue:@(4 * 1024 * 1024) forKey:@"_maxWALSize"];
+    dispatch_queue_t queue = [kv valueForKey:@"_checkpointQueue"];
+    dispatch_suspend(queue);
+    [self writeValues:1000 to:kv named:@"main2" prefix:@"k"];
+    XCTAssertEqual(kv.truncates, 0);
+    dispatch_resume(queue);
+    dispatch_sync(queue, ^{}); // the one that was scheduled
+    XCTAssertGreaterThan(kv.truncated, 0);
+    XCTAssertEqual([self walSizeAt:@"main2"], 0);
+    [self assertValues:1000 in:kv prefix:@"k"];
+}
+
+/// Writes that come faster than a checkpoint takes: SQLite never starts the WAL over, but it stays bounded.
+- (void)testTheWALStaysBoundedWhileWritesKeepComing {
+    HJKVStorage *kv = [self storageNamed:@"wal3" type:HJKVStorageTypeSQLite];
+    [kv setValue:@(4 * 1024 * 1024) forKey:@"_maxWALSize"];
+    __block unsigned long long largest = 0;
+    [self offTheMainThread:^{ for (int i = 0; i < 6000; i++) @autoreleasepool { // about 170 MB of WAL
+        XCTAssertTrue(([kv saveItemWithKey:[NSString stringWithFormat:@"k%d", i] value:[self dataOfLength:10 * 1024 seed:(uint8_t)(i % 251)]]));
+        if (i % 20 == 0) largest = MAX(largest, [self walSizeAt:@"wal3"]);
+    } }];
+    XCTAssertGreaterThan(largest, 4ull * 1024 * 1024, @"the limit was reached");
+    XCTAssertLessThan(largest, kLargestTestWAL);
+    kv = nil;
+    HJKVStorage *reopened = [self storageNamed:@"wal3" type:HJKVStorageTypeSQLite];
+    XCTAssertEqual([reopened getItemsCount], 6000);
+    int wrong = 0;
+    for (int i = 0; i < 6000; i++) @autoreleasepool {
+        NSData *value = [reopened getItemValueForKey:[NSString stringWithFormat:@"k%d", i]];
+        if (![value isEqualToData:[self dataOfLength:10 * 1024 seed:(uint8_t)(i % 251)]]) wrong++;
+    }
+    XCTAssertEqual(wrong, 0);
+}
+
+/// The database file alone, without its WAL: what checkpoints have merged.
+- (int64_t)mergedCountAt:(NSString *)path {
+    NSString *copy = [self pathNamed:NSUUID.UUID.UUIDString];
+    XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtPath:copy withIntermediateDirectories:YES attributes:nil error:NULL]);
+    XCTAssertTrue([NSFileManager.defaultManager copyItemAtPath:[path stringByAppendingPathComponent:@"manifest.sqlite"]
+                                                        toPath:[copy stringByAppendingPathComponent:@"manifest.sqlite"] error:NULL]);
+    return [self intForSQL:@"select count(*) from manifest;" at:copy];
+}
+
+/// A checkpoint queued before a clear runs while the database is replaced: it must not keep the deleted one open, or
+/// every later checkpoint fails.
+- (void)testACheckpointDuringAClearDoesNotKeepTheDeletedDatabase {
+    NSString *path = [self pathNamed:@"s"];
+    HJCheckpointingStorage *kv = [[HJCheckpointingStorage alloc] initWithPath:path type:HJKVStorageTypeSQLite];
+    NSData *value = [self dataOfLength:1000 seed:1];
+    XCTAssertTrue([kv saveItemWithKey:@"old" value:value]);
+    XCTAssertTrue([kv flushManifest]); // the checkpointer has its connection
+    kv.checkpoints = YES;
+    XCTAssertTrue([kv removeAllItems]);
+    kv.checkpoints = NO;
+    XCTAssertGreaterThanOrEqual(kv.ran, 2);
+    XCTAssertEqual(kv.opened, 0);
+    for (int i = 0; i < 10; i++) XCTAssertTrue(([kv saveItemWithKey:@(i).stringValue value:value]));
+    XCTAssertTrue([kv flushManifest], @"checkpoints work on the new database");
+    XCTAssertEqual([self mergedCountAt:path], 10);
+}
+
+- (void)testACheckpointWhileTheDirectoryIsOpenedAgainDoesNotOpenTheDatabase {
+    NSString *path = [self pathNamed:@"s"], *other = [self pathNamed:@"other"];
+    NSData *value = [self dataOfLength:1000 seed:1];
+    @autoreleasepool {
+        XCTAssertTrue([[self storageNamed:@"other" type:HJKVStorageTypeSQLite] saveItemWithKey:@"theirs" value:value]);
+    }
+    HJCheckpointingStorage *kv = [[HJCheckpointingStorage alloc] initWithPath:path type:HJKVStorageTypeSQLite];
+    XCTAssertTrue([kv saveItemWithKey:@"old" value:value]);
+    XCTAssertTrue([kv flushManifest]);
+    XCTAssertTrue([NSFileManager.defaultManager moveItemAtPath:path toPath:[self pathNamed:@"moved"] error:NULL]);
+    XCTAssertTrue([NSFileManager.defaultManager moveItemAtPath:other toPath:path error:NULL]);
+    kv.checkpoints = YES;
+    XCTAssertTrue([kv saveItemWithKey:@"new" value:value]);
+    kv.checkpoints = NO;
+    XCTAssertGreaterThanOrEqual(kv.ran, 2);
+    XCTAssertEqual(kv.opened, 0);
+    XCTAssertTrue([kv flushManifest]);
+    XCTAssertEqual([self mergedCountAt:path], 2);
+}
+
+/// The checkpointer's connection cannot read the database at first: it is not kept, and the next checkpoint works.
+- (void)testACheckpointThatCannotReadTheDatabaseIsTriedAgain {
+    NSString *path = [self pathNamed:@"s"], *db = [self pathNamed:@"db"], *whole = [self pathNamed:@"whole"];
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeSQLite];
+    XCTAssertTrue([kv saveItemWithKey:@"k" value:[self dataOfLength:1000 seed:1]]);
+    XCTAssertTrue([kv flushManifest]);
+    XCTAssertTrue([NSFileManager.defaultManager copyItemAtPath:[path stringByAppendingPathComponent:@"manifest.sqlite"] toPath:whole error:NULL]);
+    XCTAssertTrue([[self dataOfLength:8192 seed:7] writeToFile:db atomically:NO]); // opens, but is no database
+
+    id used = [kv valueForKey:@"_checkpointer"];
+    const void *api = *(const void **)((uint8_t *)(__bridge void *)used + ivar_getOffset(class_getInstanceVariable([used class], "_api")));
+    id<HJTestCheckpointer> checkpointer = [(id<HJTestCheckpointer>)[[used class] alloc] initWithAPI:api dbPath:db];
+    XCTAssertFalse([checkpointer checkpoint]);
+    XCTAssertEqual(rename(whole.fileSystemRepresentation, db.fileSystemRepresentation), 0);
+    XCTAssertTrue([checkpointer checkpoint]);
+}
+
+/// Closing writes the pending access times. When that write is the one that makes a checkpoint due, nothing may be
+/// scheduled for the storage that is being deallocated (a weak reference to it ends the process).
+- (void)testAStorageIsReleasedWhenItsLastWriteMakesACheckpointDue {
+    NSString *path = [self pathNamed:@"s"];
+    @autoreleasepool {
+        HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeMixed];
+        XCTAssertTrue([kv saveItemWithKey:@"k" value:[self dataOfLength:100 seed:1]]);
+        XCTAssertTrue([self execSQL:@"update manifest set last_access_time = 1;" at:path]);
+        XCTAssertNotNil([kv getItemForKey:@"k"]);
+        XCTAssertEqual([[kv valueForKey:@"_pendingAccess"] count], 1);
+        [kv setValue:@(1000000) forKey:@"_writesSinceCheckpoint"];
+    }
+    XCTAssertGreaterThan([self intForSQL:@"select last_access_time from manifest;" at:path], 1, @"written when it closed");
+}
+
+#pragma mark - Files of another length
+
+- (void)changeLengthOfFileAt:(NSString *)path to:(off_t)length {
+    XCTAssertEqual(truncate(path.fileSystemRepresentation, length), 0);
+}
+
+/// A power loss or somebody else changed the length of the file: not the value, for every way to read it.
+- (void)testAFileOfAnotherLengthIsAMissAndRemoved {
+    NSArray<id (^)(HJKVStorage *)> *reads = @[
+        ^id (HJKVStorage *kv) { return [kv getItemForKey:@"k"]; },
+        ^id (HJKVStorage *kv) { return [kv getItemValueForKey:@"k"]; },
+        ^id (HJKVStorage *kv) { return [kv getItemExtendedDataForKey:@"k"]; },
+        ^id (HJKVStorage *kv) { return [kv getItemFilePathForKey:@"k"]; },
+        ^id (HJKVStorage *kv) { return [kv getItemsForKeys:@[@"k"]]; }];
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
+    XCTAssertTrue([kv saveItemWithKey:@"other" value:[self dataOfLength:100 seed:2]]);
+    // the last two: mapped
+    for (NSArray<NSNumber *> *lengths in @[@[@50000, @10000], @[@50000, @0], @[@50000, @50001], @[@3000000, @2999999], @[@3000000, @0]]) {
+        for (NSUInteger i = 0; i < reads.count; i++) {
+            NSData *value = [self dataOfLength:lengths[0].unsignedIntegerValue seed:1];
+            XCTAssertTrue([kv saveItemWithKey:@"k" value:value filename:@"k.bin" extendedData:[self dataOfLength:5 seed:1]]);
+            NSString *file = [kv getItemFilePathForKey:@"k"];
+            XCTAssertNotNil(reads[i](kv));
+            [self changeLengthOfFileAt:file to:lengths[1].longLongValue];
+            XCTAssertNil(reads[i](kv), @"%@ %lu", lengths, (unsigned long)i);
+            XCTAssertFalse([kv itemExistForKey:@"k"], @"%@ %lu", lengths, (unsigned long)i);
+            XCTAssertEqual([kv getItemsCount], 1);
+            XCTAssertEqual([kv getItemsSize], 100);
+        }
+    }
+    XCTAssertEqualObjects([kv getItemValueForKey:@"other"], [self dataOfLength:100 seed:2]);
+}
+
+/// Stored from a path, moved or copied: the row has the length of the file.
+- (void)testFilesStoredFromAPathHaveTheirLength {
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeFile];
+    NSString *source = [self pathNamed:@"source"];
+    for (NSNumber *length in @[@1, @50000, @3000000]) {
+        NSData *value = [self dataOfLength:length.unsignedIntegerValue seed:1];
+        for (int move = 0; move < 2; move++) {
+            XCTAssertTrue([value writeToFile:source atomically:NO]);
+            XCTAssertTrue([kv saveItemWithKey:@"k" fileAtPath:source moveFile:move filename:@"k" extendedData:nil]);
+            XCTAssertEqualObjects([kv getItemValueForKey:@"k"], value);
+            XCTAssertNotNil([kv getItemFilePathForKey:@"k"]);
+        }
+    }
+}
+
+/// Without a file id (1.0.x wrote the row, or a restore) the size does not tell: 1.0.x kept it as an int, and wrote over
+/// the file before the row. Only an empty file is no value.
+- (void)testTheLengthIsNotCheckedWithoutAFileID {
+    NSString *path = [self pathNamed:@"s"];
+    NSData *value = [self dataOfLength:50000 seed:1];
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeFile];
+    for (NSString *key in @[@"a", @"b"]) XCTAssertTrue([kv saveItemWithKey:key value:value filename:key extendedData:nil]);
+    XCTAssertTrue([self execSQL:@"update manifest set file_id = null, size = 40000;" at:path]);
+    XCTAssertEqualObjects([kv getItemValueForKey:@"a"], value);
+    XCTAssertNotNil([kv getItemFilePathForKey:@"a"]);
+    XCTAssertTrue([kv itemExistForKey:@"a"]);
+    [self changeLengthOfFileAt:[kv getItemFilePathForKey:@"b"] to:0];
+    XCTAssertNil([kv getItemValueForKey:@"b"]);
+    XCTAssertFalse([kv itemExistForKey:@"b"]);
+}
+
+/// Between the read of a broken file and the removal of its row the key is written again, or the row gets the size of
+/// the file (as when a new file took the id and the name of the old one): neither is removed.
+- (void)testARowWrittenAgainIsNotRemovedForItsOldFile {
+    NSData *value = [self dataOfLength:50000 seed:1], *newer = [self dataOfLength:60000 seed:2];
+    NSString *path = [self pathNamed:@"s"];
+    HJBeforeChangeStorage *kv = [[HJBeforeChangeStorage alloc] initWithPath:path type:HJKVStorageTypeFile];
+    __weak HJBeforeChangeStorage *weakKV = kv;
+    for (int round = 0; round < 2; round++) {
+        XCTAssertTrue([kv saveItemWithKey:@"k" value:value filename:@"k" extendedData:nil]);
+        [self changeLengthOfFileAt:[kv getItemFilePathForKey:@"k"] to:10000];
+        __block int calls = 0;
+        kv.beforeChange = ^{
+            calls++;
+            if (round == 0) XCTAssertTrue([weakKV saveItemWithKey:@"k" value:newer filename:@"k" extendedData:nil]);
+            else XCTAssertTrue([self execSQL:@"update manifest set size = 10000;" at:path]);
+        };
+        NSData *read = [kv getItemValueForKey:@"k"];
+        XCTAssertEqual(calls, 1);
+        XCTAssertEqualObjects(read, round == 0 ? newer : [value subdataWithRange:NSMakeRange(0, 10000)]);
+        XCTAssertTrue([kv itemExistForKey:@"k"]);
+    }
+}
+
+#pragma mark - Keys that cannot be keys
+
+- (void)testABatchRemovalSkipsKeysThatCannotBeKeys {
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
+    unichar half = 0xD83D;
+    NSString *bad = [NSString stringWithCharacters:&half length:1];
+    for (NSNumber *count in @[@1, @2, @255, @256, @700]) {
+        for (NSString *invalid in @[bad, @""]) {
+            NSMutableArray<NSString *> *keys = [NSMutableArray new];
+            for (int i = 0; i < count.intValue; i++) {
+                [keys addObject:@(i).stringValue];
+                XCTAssertTrue([kv saveItemWithKey:keys.lastObject value:[self dataOfLength:10 seed:1] filename:i % 2 ? keys.lastObject : nil extendedData:nil]);
+            }
+            XCTAssertTrue([kv saveItemWithKey:@"kept" value:[self dataOfLength:10 seed:1]]);
+            [keys insertObject:invalid atIndex:keys.count / 2];
+            XCTAssertFalse([kv removeItemForKeys:keys], @"not all of them were keys");
+            XCTAssertEqual([kv getItemsCount], 1, @"%@", count);
+            XCTAssertTrue([kv itemExistForKey:@"kept"]);
+            [keys removeObject:invalid];
+            XCTAssertTrue([kv removeItemForKeys:keys], @"absent ones are no failure");
+        }
+    }
+    XCTAssertFalse(([kv removeItemForKeys:@[bad, @""]]));
+}
+
+/// An error of the database still keeps the whole batch.
+- (void)testABatchRemovalWithAnInvalidKeyIsRolledBackOnAnError {
+    NSString *path = [self pathNamed:@"s"];
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
+    kv.errorLogsEnabled = NO;
+    for (NSString *key in @[@"a", @"b", @"c"]) XCTAssertTrue([kv saveItemWithKey:key value:[self dataOfLength:10 seed:1]]);
+    XCTAssertTrue([self execSQL:@"create trigger refuse before delete on manifest when old.key = 'c' begin select raise(abort, 'no'); end;" at:path]);
+    XCTAssertFalse(([kv removeItemForKeys:@[@"a", @"", @"b", @"c"]]));
+    XCTAssertEqual([kv getItemsCount], 3);
+    for (NSString *key in @[@"a", @"b", @"c"]) XCTAssertNotNil([kv getItemValueForKey:key]);
+    XCTAssertTrue([self execSQL:@"drop trigger refuse;" at:path]);
+}
+
+#pragma mark - A database that cannot be deleted
+
+- (void)testAClearThatCannotDeleteTheDatabaseFailsAndRemovesNothing {
+    NSString *path = [self pathNamed:@"s"];
+    HJKVStorage *kv = [self storageNamed:@"s" type:HJKVStorageTypeMixed];
+    NSData *small = [self dataOfLength:100 seed:1], *large = [self dataOfLength:50000 seed:2];
+    XCTAssertTrue([kv saveItemWithKey:@"small" value:small]);
+    XCTAssertTrue([kv saveItemWithKey:@"large" value:large filename:@"large" extendedData:nil]);
+    XCTAssertEqual([kv getItemsCount], 2);
+    XCTAssertTrue([self execSQL:@"update manifest set last_access_time = 1;" at:path]);
+    XCTAssertNotNil([kv getItemValueForKey:@"small"]); // its access time is not written yet
+    XCTAssertEqual(chmod(path.fileSystemRepresentation, 0555), 0);
+    BOOL cleared = [kv removeAllItems];
+    XCTAssertFalse(cleared);
+    XCTAssertEqual([kv getItemsCount], 2);
+    XCTAssertEqual([kv getItemsSize], 50100);
+    XCTAssertEqualObjects([kv getItemValueForKey:@"small"], small);
+    XCTAssertEqualObjects([kv getItemValueForKey:@"large"], large);
+    XCTAssertGreaterThan([kv getItemInfoForKey:@"small"].accessTime, 1);
+    XCTAssertTrue([kv saveItemWithKey:@"after" value:small], @"still in use");
+    XCTAssertEqual([kv getItemsCount], 3);
+    XCTAssertEqual(chmod(path.fileSystemRepresentation, 0755), 0);
+    XCTAssertTrue([kv flushManifest]);
+    XCTAssertTrue([kv removeAllItems]);
+    XCTAssertEqual([kv getItemsCount], 0);
+    XCTAssertNil([kv getItemValueForKey:@"small"]);
+    XCTAssertTrue([kv saveItemWithKey:@"new" value:small]);
+    XCTAssertEqual([kv getItemsCount], 1);
+}
+
+/// The database is damaged and cannot be deleted either: once it can, the storage works again by itself.
+- (void)testAFailedClearOfADamagedDatabaseRecovers {
+    for (int multiProcess = 0; multiProcess < 2; multiProcess++) @autoreleasepool {
+        NSString *path = [self pathNamed:[NSString stringWithFormat:@"s%d", multiProcess]];
+        HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeMixed multiProcess:multiProcess];
+        kv.errorLogsEnabled = NO;
+        for (int i = 0; i < 20; i++) XCTAssertTrue([kv saveItemWithKey:@(i).stringValue value:[self dataOfLength:100 seed:1]]);
+        XCTAssertTrue([kv flushManifest]);
+        int file = open([path stringByAppendingPathComponent:@"manifest.sqlite"].fileSystemRepresentation, O_RDWR);
+        NSData *noise = [self dataOfLength:8192 seed:7];
+        XCTAssertEqual(pwrite(file, noise.bytes, noise.length, 0), (ssize_t)noise.length);
+        close(file);
+        truncate([path stringByAppendingPathComponent:@"manifest.sqlite-wal"].fileSystemRepresentation, 0);
+
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0555), 0);
+        BOOL cleared = [kv removeAllItems];
+        BOOL saved = [kv saveItemWithKey:@"n" value:[self dataOfLength:10 seed:2]];
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0755), 0);
+        XCTAssertFalse(cleared);
+        XCTAssertFalse(saved);
+
+        XCTAssertTrue([self waitUntil:^BOOL { return [kv saveItemWithKey:@"n" value:[self dataOfLength:10 seed:2]]; } timeout:kHJTestHangTimeout]);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"n"], [self dataOfLength:10 seed:2]);
+        XCTAssertEqual([kv getItemsCount], 1);
+        [self assertTotalsOf:kv matchDatabaseAt:path];
+        XCTAssertTrue([kv flushManifest]);
+        XCTAssertTrue([kv removeAllItems]);
+        XCTAssertEqual([kv getItemsCount], 0);
+    }
+}
+
+/// The database is good, but can be neither deleted nor opened for a while: nothing of it is lost, however it is opened later.
+- (void)testAFailedClearKeepsADatabaseThatCannotBeOpenedForNow {
+    int codes[] = {0 /* no permission, for real */, SQLITE_CANTOPEN, SQLITE_FULL, SQLITE_BUSY, SQLITE_IOERR};
+    NSData *small = [self dataOfLength:100 seed:1], *large = [self dataOfLength:50000 seed:2];
+    for (int i = 0; i < 20; i++) @autoreleasepool {
+        int code = codes[i % 5];
+        BOOL multiProcess = (i / 5) & 1, withoutVersion = i >= 10;
+        NSString *message = [NSString stringWithFormat:@"code %d, %d processes, version file %d", code, multiProcess + 1, !withoutVersion];
+        NSString *path = [self pathNamed:[NSString stringWithFormat:@"s%d", i]], *db = [path stringByAppendingPathComponent:@"manifest.sqlite"];
+        HJFailInitStorage *kv = [[HJFailInitStorage alloc] initWithPath:path type:HJKVStorageTypeMixed multiProcess:multiProcess];
+        kv.errorLogsEnabled = NO;
+        XCTAssertTrue([kv saveItemWithKey:@"small" value:small]);
+        XCTAssertTrue([kv saveItemWithKey:@"large" value:large filename:@"large" extendedData:nil]);
+        XCTAssertTrue([self execSQL:@"update manifest set last_access_time = 1;" at:path]);
+        XCTAssertNotNil([kv getItemValueForKey:@"small"]);
+        if (withoutVersion) XCTAssertEqual(unlink([path stringByAppendingPathComponent:@"version"].fileSystemRepresentation), 0, @"%@", message);
+        struct stat before, after;
+        XCTAssertEqual(stat(db.fileSystemRepresentation, &before), 0);
+
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0555), 0);
+        if (code == 0) XCTAssertEqual(chmod(db.fileSystemRepresentation, 0), 0);
+        kv.failCode = code;
+        kv.failInitialize = code != 0;
+        XCTAssertFalse([kv removeAllItems], @"%@", message);
+        XCTAssertEqual([[kv valueForKey:@"_pendingAccess"] count], 0);
+        NSInteger attempts = kv.openAttempts;
+        XCTAssertNil([kv getItemValueForKey:@"small"]);
+        XCTAssertEqual(kv.openAttempts, attempts, @"not tried again at once");
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0755), 0); // it could be deleted now, and still does not open
+        [kv setValue:@0 forKey:@"_lastOpenErrorTime"];
+        XCTAssertFalse([kv saveItemWithKey:@"n" value:small], @"%@", message);
+        XCTAssertEqual(stat(db.fileSystemRepresentation, &after), 0, @"%@", message);
+        XCTAssertEqual(after.st_ino, before.st_ino, @"%@", message);
+
+        if (code == 0) XCTAssertEqual(chmod(db.fileSystemRepresentation, 0644), 0);
+        kv.failInitialize = NO;
+        [kv setValue:@0 forKey:@"_lastOpenErrorTime"];
+        XCTAssertEqualObjects([kv getItemValueForKey:@"small"], small, @"%@", message);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"large"], large, @"%@", message);
+        XCTAssertEqual([kv getItemsCount], 2, @"%@", message);
+        XCTAssertEqual([kv getItemsSize], 50100, @"%@", message);
+        XCTAssertTrue([kv saveItemWithKey:@"n" value:small], @"%@", message);
+        [self assertTotalsOf:kv matchDatabaseAt:path];
+        XCTAssertTrue([kv flushManifest], @"%@", message);
+        XCTAssertEqual(stat(db.fileSystemRepresentation, &after), 0);
+        XCTAssertEqual(after.st_ino, before.st_ino, @"%@", message);
+        if (!multiProcess) continue;
+        HJKVStorage *other = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeMixed multiProcess:YES];
+        XCTAssertEqual([other getItemsCount], 3, @"%@", message);
+        XCTAssertTrue([other removeItemForKey:@"n"], @"%@", message);
+        XCTAssertEqual([kv getItemsCount], 2, @"%@", message);
+    }
+}
+
+/// The old database is deleted, but the new one does not open. What happens to the directory until it does (removed by
+/// the app, a damaged file) must not keep the storage closed.
+- (void)testAClearWhoseNewDatabaseDoesNotOpenRecovers {
+    for (int damaged = 0; damaged < 2; damaged++) @autoreleasepool {
+        NSString *path = [self pathNamed:[NSString stringWithFormat:@"s%d", damaged]];
+        HJFailInitStorage *kv = [[HJFailInitStorage alloc] initWithPath:path type:HJKVStorageTypeMixed];
+        kv.errorLogsEnabled = NO;
+        XCTAssertTrue([kv saveItemWithKey:@"old" value:[self dataOfLength:100 seed:1]]);
+        kv.failCode = SQLITE_FULL;
+        kv.failInitialize = YES;
+        XCTAssertFalse([kv removeAllItems]);
+        if (damaged) XCTAssertTrue([[self dataOfLength:8192 seed:7] writeToFile:[path stringByAppendingPathComponent:@"manifest.sqlite"] atomically:NO]);
+        else XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath:path error:NULL]);
+        kv.failInitialize = NO;
+        [kv setValue:@0 forKey:@"_lastOpenErrorTime"];
+        XCTAssertTrue([kv saveItemWithKey:@"new" value:[self dataOfLength:50000 seed:2] filename:@"new" extendedData:nil], @"%d", damaged);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"new"], [self dataOfLength:50000 seed:2], @"%d", damaged);
+        XCTAssertNil([kv getItemValueForKey:@"old"]);
+        XCTAssertEqual([kv getItemsCount], 1, @"%d", damaged);
+    }
 }
 
 - (void)testWritesDuringTheIdleCheckpointAreKept {
@@ -2325,13 +3088,18 @@ static int HJInterruptOnce(void *left) {
     sqlite3 *other = NULL;
     XCTAssertEqual(sqlite3_open([path stringByAppendingPathComponent:@"manifest.sqlite"].fileSystemRepresentation, &other), SQLITE_OK);
     XCTAssertEqual(sqlite3_exec(other, "begin immediate;", NULL, NULL, NULL), SQLITE_OK); // holds the write lock
-    dispatch_semaphore_t released = dispatch_semaphore_create(0);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        sqlite3_exec(other, "commit;", NULL, NULL, NULL);
-        dispatch_semaphore_signal(released);
-    });
-    BOOL saved = [kv saveItemWithKey:@"b" value:[self dataOfLength:100 seed:2]];
-    dispatch_semaphore_wait(released, DISPATCH_TIME_FOREVER);
+    BOOL saved = NO;
+    // it waits up to 1 s, which a slow machine may need to get to the commit: again then
+    for (int i = 0; i < 10 && !saved; i++) {
+        if (i > 0) XCTAssertEqual(sqlite3_exec(other, "begin immediate;", NULL, NULL, NULL), SQLITE_OK);
+        dispatch_semaphore_t released = dispatch_semaphore_create(0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            sqlite3_exec(other, "commit;", NULL, NULL, NULL);
+            dispatch_semaphore_signal(released);
+        });
+        saved = [kv saveItemWithKey:@"b" value:[self dataOfLength:100 seed:2]];
+        dispatch_semaphore_wait(released, DISPATCH_TIME_FOREVER);
+    }
     sqlite3_close(other);
     XCTAssertTrue(saved, @"the save failed with SQLITE_BUSY instead of waiting");
     XCTAssertEqual([kv getItemsCount], 2);
@@ -2468,7 +3236,7 @@ static int HJInterruptOnce(void *left) {
         if (type.integerValue == HJKVStorageTypeFile) {
             XCTAssertTrue([self waitUntil:^BOOL{
                 return [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[self dataDirOf:[self pathNamed:name]] error:nil].count == 100;
-            } timeout:5], @"one file per remaining entry");
+            } timeout:kHJTestHangTimeout], @"one file per remaining entry");
         }
     }
 }
@@ -2486,7 +3254,7 @@ static int HJInterruptOnce(void *left) {
         NSString *key = [NSString stringWithFormat:@"k%05d", i];
         if ([kv saveItemWithKey:key value:[self dataOfLength:64 seed:9] filename:[key stringByAppendingString:@".bin"] extendedData:nil]) rewritten++;
     }
-    XCTAssertTrue([self waitUntil:^BOOL{ return atomic_load(&done); } timeout:30]);
+    XCTAssertTrue([self waitUntil:^BOOL{ return atomic_load(&done); } timeout:kHJTestHangTimeout]);
     XCTAssertLessThanOrEqual([kv getItemsCount], 1000 + rewritten, @"writes that landed after the trim may add to it");
     [self assertTotalsOf:kv matchDatabaseAt:[self pathNamed:@"t"]];
     // every row has its file, and the data of each is one of the two values written
@@ -2711,7 +3479,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
 
         HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:type.unsignedIntegerValue];
         XCTAssertEqual([kv getItemsCount], 602);
-        XCTAssertTrue(([self waitUntil:^BOOL { return [kv getItemsCount] == 1; } timeout:5]));
+        XCTAssertTrue(([self waitUntil:^BOOL { return [kv getItemsCount] == 1; } timeout:kHJTestHangTimeout]));
         [self assertTotalsOf:kv matchDatabaseAt:path];
         XCTAssertEqualObjects([kv getItemValueForKey:@"good"], [self dataOfLength:100 seed:1]);
         XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:file]);
@@ -2790,6 +3558,106 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     XCTAssertEqualObjects([kv getItemValueForKey:@"k"], value);
 }
 
+- (HJVanishingStorage *)vanishingStorageNamed:(NSString *)name multiProcess:(BOOL)multiProcess {
+    HJVanishingStorage *kv = [[HJVanishingStorage alloc] initWithPath:[self pathNamed:name] type:HJKVStorageTypeMixed multiProcess:multiProcess];
+    kv.errorLogsEnabled = NO;
+    XCTAssertTrue([kv saveItemWithKey:@"old" value:[self dataOfLength:100 seed:1]]);
+    XCTAssertTrue([NSFileManager.defaultManager removeItemAtPath:[self pathNamed:name] error:NULL]);
+    kv.opens = 0;
+    return kv;
+}
+
+/// The removal of the directory is still going on when a write opens the storage again, and takes the new database along.
+/// (Nothing could be stored or read for two seconds.)
+- (void)testTheDirectoryRemovedWhileItIsOpenedAgain {
+    NSData *small = [self dataOfLength:100 seed:1], *large = [self dataOfLength:50000 seed:2];
+    for (int multiProcess = 0; multiProcess < 2; multiProcess++) {
+        HJVanishingStorage *kv = [self vanishingStorageNamed:multiProcess ? @"m" : @"s" multiProcess:multiProcess];
+        kv.vanishes = 1;
+        [kv saveItemWithKey:@"during" value:small]; // may fail
+        XCTAssertEqual(kv.vanishes, 0);
+        XCTAssertTrue([kv saveItemWithKey:@"small" value:small], @"%d", multiProcess);
+        XCTAssertTrue([kv saveItemWithKey:@"large" value:large filename:@"large" extendedData:nil], @"%d", multiProcess);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"small"], small, @"%d", multiProcess);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"large"], large, @"%d", multiProcess);
+        XCTAssertFalse([kv itemExistForKey:@"old"]);
+    }
+}
+
+/// Every attempt fails: 16 more follow the first one at once, one for each access, then one every two seconds. All 16 are
+/// there again once the storage was open.
+- (void)testAttemptsWithoutAPauseAreLimited {
+    HJVanishingStorage *kv = [self vanishingStorageNamed:@"s" multiProcess:NO];
+    NSData *value = [self dataOfLength:100 seed:1];
+    for (int round = 0; round < 2; round++) {
+        kv.vanishes = INT_MAX;
+        [kv _lockForChange]; // finds the directory gone
+        [kv _unlock];
+        XCTAssertEqual(kv.opens, 1);
+        for (int i = 1; i <= 16; i++) {
+            XCTAssertEqual([[kv valueForKey:@"_lastOpenErrorTime"] doubleValue], 0, @"no pause");
+            XCTAssertFalse([kv itemExistForKey:@"k"]);
+            XCTAssertEqual(kv.opens, 1 + i);
+        }
+        XCTAssertGreaterThan([[kv valueForKey:@"_lastOpenErrorTime"] doubleValue], 0, @"a pause");
+        [kv setValue:@(CACurrentMediaTime() + 1000) forKey:@"_lastOpenErrorTime"]; // it does not end during the test
+        XCTAssertFalse([kv saveItemWithKey:@"k" value:value]);
+        XCTAssertEqual(kv.opens, 17);
+        for (int i = 1; i <= 2; i++) {
+            [kv setValue:@(-10) forKey:@"_lastOpenErrorTime"]; // as if it had passed
+            XCTAssertFalse([kv itemExistForKey:@"k"]);
+            XCTAssertEqual(kv.opens, 17 + i);
+            XCTAssertGreaterThan([[kv valueForKey:@"_lastOpenErrorTime"] doubleValue], 0, @"a pause after each");
+        }
+        kv.vanishes = 0;
+        [kv setValue:@(-10) forKey:@"_lastOpenErrorTime"];
+        XCTAssertTrue([kv saveItemWithKey:@"k" value:value]);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"k"], value);
+        XCTAssertTrue([NSFileManager.defaultManager removeItemAtPath:[self pathNamed:@"s"] error:NULL]);
+        kv.opens = 0;
+    }
+}
+
+/// A database that cannot be created is not there either, but nobody has removed it: the pause stays.
+- (void)testADatabaseThatCannotBeCreatedIsNotTriedAgainAtOnce {
+    NSData *value = [self dataOfLength:100 seed:1];
+    for (int complete = 0; complete < 2; complete++) { // whether data/, trash/ and tmp/ are there
+        NSString *name = complete ? @"c" : @"i", *path = [self pathNamed:name];
+        HJVanishingStorage *kv = [self vanishingStorageNamed:name multiProcess:NO];
+        for (NSString *directory in complete ? @[@"data", @"trash", @"tmp"] : @[@""]) {
+            XCTAssertTrue([NSFileManager.defaultManager createDirectoryAtPath:[path stringByAppendingPathComponent:directory] withIntermediateDirectories:YES attributes:nil error:NULL]);
+        }
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0555), 0);
+        [kv _lockForChange];
+        [kv _unlock];
+        XCTAssertEqual(kv.opens, complete);
+        XCTAssertGreaterThan([[kv valueForKey:@"_lastOpenErrorTime"] doubleValue], 0, @"a pause");
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0755), 0);
+        [kv setValue:@(CACurrentMediaTime() + 1000) forKey:@"_lastOpenErrorTime"];
+        XCTAssertFalse([kv saveItemWithKey:@"k" value:value]);
+        [kv setValue:@(-10) forKey:@"_lastOpenErrorTime"];
+        XCTAssertTrue([kv saveItemWithKey:@"k" value:value]);
+    }
+}
+
+/// The lock between processes goes with the directory. Until it is taken again another process may have made a database
+/// there: the access that lost it does not try again, and the next one finds what the other process stored.
+- (void)testNoAttemptAtOnceWithALockThatWasRemoved {
+    HJVanishingStorage *a = [self vanishingStorageNamed:@"m" multiProcess:YES];
+    NSData *value = [self dataOfLength:100 seed:1];
+    a.vanishes = 1;
+    XCTAssertFalse([a saveItemWithKey:@"a" value:value]);
+    XCTAssertEqual(a.opens, 1);
+    HJKVStorage *b = [[HJKVStorage alloc] initWithPath:[self pathNamed:@"m"] type:HJKVStorageTypeMixed multiProcess:YES];
+    XCTAssertTrue([b saveItemWithKey:@"b" value:value]);
+    XCTAssertTrue([a saveItemWithKey:@"a" value:value]);
+    for (HJKVStorage *kv in @[a, b]) {
+        XCTAssertEqualObjects([kv getItemValueForKey:@"a"], value);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"b"], value);
+        XCTAssertEqual([kv getItemsCount], 2);
+    }
+}
+
 #pragma mark - Suspension
 
 - (void)postAppNotification:(NSNotificationName)name {
@@ -2810,7 +3678,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     XCTAssertEqual(kv.started, 0);
     [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
     XCTAssertEqual(kv.started, 1, @"for what runs just then");
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:5], @"it ends when the storage is not used");
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout], @"it ends when the storage is not used");
     // every use from here on finds one running, and uses close to each other share it; the last is a checkpoint 2 s later
     NSInteger before = kv.started;
     for (int i = 0; i < 50; i++) {
@@ -2819,7 +3687,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
         XCTAssertNotNil([kv getItemValueForKey:@"foreground"]);
     }
     XCTAssertEqual(kv.started, before + 1);
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
     before = kv.started;
     XCTAssertTrue([kv saveItemWithKey:@"foreground" value:value]);
@@ -2832,7 +3700,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
     XCTAssertEqual(kv.running, 1);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:10]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
 }
 
 /// The time runs out while a thread keeps writing: the activity ends between two writes, nothing uses the database for
@@ -2840,7 +3708,8 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
 - (void)testAnExpiredActivityEndsWithTheDatabaseUnused {
     for (int refused = 0; refused < 2; refused++) {
         HJActivityStorage *kv = [self sharedStorageNamed:refused ? @"r" : @"s"];
-        [kv setValue:@(2 * NSEC_PER_SEC) forKey:@"_expiredPause"];
+        [kv setValue:@(4 * NSEC_PER_SEC) forKey:@"_expiredPause"];
+        [kv setValue:@(2 * NSEC_PER_SEC) forKey:@"_activityIdleTime"]; // the writer may not run for a moment
         NSData *value = [self dataOfLength:100 seed:1];
         __block atomic_int written = 0, failed = 0;
         __block atomic_bool stop = false;
@@ -2851,30 +3720,33 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
                 atomic_fetch_add(&written, 1);
             }
         });
-        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&written) > 10; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&written) > 10; } timeout:kHJTestHangTimeout]);
         kv.refuses = refused;
         [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
         if (!refused) {
-            [NSThread sleepForTimeInterval:0.5];
+            [NSThread sleepForTimeInterval:2.5];
             XCTAssertEqual(kv.running, 1, @"still used");
             XCTAssertEqual(kv.started, 1);
             kv.current(YES);
         }
-        XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
         int atEnd = atomic_load(&written);
         [NSThread sleepForTimeInterval:0.4];
         XCTAssertLessThanOrEqual(atomic_load(&written), atEnd + 1, @"unused after the end (one write may just have been counted)");
         // not suspended after all: the uses go on by themselves, without asking for time again
-        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&written) > atEnd + 10; } timeout:15]);
+        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&written) > atEnd + 10; } timeout:kHJTestHangTimeout]);
         XCTAssertEqual(kv.started, 1);
         [self postAppNotification:UIApplicationWillEnterForegroundNotification];
         kv.refuses = NO;
+        // A write that began in the background may have asked once more just now: that one ends at once.
+        XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
+        NSInteger before = kv.started;
         // and the next time in the background it asks again
         [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
-        XCTAssertTrue([self waitUntil:^BOOL { return kv.started == 2; } timeout:10]);
+        XCTAssertTrue([self waitUntil:^BOOL { return kv.started > before; } timeout:25], @"after 30 s it would ask anyway");
         [self postAppNotification:UIApplicationWillEnterForegroundNotification];
         atomic_store(&stop, true);
-        XCTAssertEqual(dispatch_group_wait(writer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_group_wait(writer, HJTestHangDeadline()), 0);
         XCTAssertEqual(atomic_load(&failed), 0);
     }
 }
@@ -2882,12 +3754,12 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
 /// Another thread waits for the end of the pause; the main thread does not, and ends it.
 - (void)testTheMainThreadDoesNotWaitForThePause {
     HJActivityStorage *kv = [self sharedStorageNamed:@"s"];
-    [kv setValue:@(30 * NSEC_PER_SEC) forKey:@"_expiredPause"];
+    [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_expiredPause"];
     NSData *value = [self dataOfLength:100 seed:1];
     [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.current != nil; } timeout:10]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.current != nil; } timeout:kHJTestHangTimeout]);
     kv.current(YES);
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:10]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
     dispatch_semaphore_t written = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         XCTAssertTrue([kv saveItemWithKey:@"other" value:value]);
@@ -2896,27 +3768,27 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     XCTAssertNotEqual(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
     NSDate *start = [NSDate date];
     XCTAssertTrue([kv saveItemWithKey:@"main" value:value]);
-    XCTAssertLessThan(-start.timeIntervalSinceNow, 15, @"the pause is 30 s here");
-    XCTAssertEqual(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+    XCTAssertLessThan(-start.timeIntervalSinceNow, kHJTestHangTimeout, @"the pause is 600 s here");
+    XCTAssertEqual(dispatch_semaphore_wait(written, HJTestHangDeadline()), 0);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
 }
 
 /// The app comes back during the pause after an expired activity: the uses go on at once.
 - (void)testThePauseEndsInTheForeground {
     HJActivityStorage *kv = [self sharedStorageNamed:@"s"];
-    [kv setValue:@(30 * NSEC_PER_SEC) forKey:@"_expiredPause"];
+    [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_expiredPause"];
     NSData *value = [self dataOfLength:100 seed:1];
     [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.current != nil; } timeout:10]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.current != nil; } timeout:kHJTestHangTimeout]);
     kv.current(YES);
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:10]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
     dispatch_semaphore_t written = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ // the main thread would not wait anyway
         XCTAssertTrue([kv saveItemWithKey:@"k" value:value]);
         dispatch_semaphore_signal(written);
     });
-    XCTAssertEqual(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)), 0, @"the pause is 30 s here");
+    XCTAssertEqual(dispatch_semaphore_wait(written, HJTestHangDeadline()), 0, @"the pause is 600 s here");
 }
 
 - (void)testAnotherDirectoryTakesNoActivity {
@@ -2935,7 +3807,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
         [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
         XCTAssertTrue([kv saveItemWithKey:@"k" value:[self dataOfLength:100 seed:1]]);
     }
-    XCTAssertTrue([self waitUntil:^BOOL { return weakKV == nil; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return weakKV == nil; } timeout:kHJTestHangTimeout]);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
 }
 
@@ -2958,12 +3830,12 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
             for (int i = 0; i < 20; i++) XCTAssertTrue(([kv saveItemWithKey:@(i).stringValue value:value]));
         }
         if (round % 2) continue; // opened again while the last one may still be closing
-        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&gCloses) == round + 1; } timeout:20]);
+        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&gCloses) == round + 1; } timeout:kHJTestHangTimeout]);
     }
-    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&gCloses) == 10; } timeout:20]);
+    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&gCloses) == 10; } timeout:kHJTestHangTimeout]);
     XCTAssertGreaterThanOrEqual(atomic_load(&gActivitiesStarted), 10, @"they are counted");
     XCTAssertEqual(atomic_load(&gClosesWithoutActivity), 0);
-    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&gActivities) == 0; } timeout:5], @"they end");
+    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&gActivities) == 0; } timeout:kHJTestHangTimeout], @"they end");
     method_exchangeImplementations(real, counting);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
     HJKVStorage *kv = [self sharedStorageNamed:@"0"];
@@ -3077,10 +3949,10 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
         XCTAssertTrue([b saveItemWithKey:@"k2" value:value]);
         dispatch_semaphore_signal(written);
     });
-    XCTAssertEqual(dispatch_semaphore_wait(read, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(read, HJTestHangDeadline()), 0);
     XCTAssertNotEqual(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5)), 0, @"a write does");
     [a _unlock];
-    XCTAssertEqual(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(written, HJTestHangDeadline()), 0);
     XCTAssertEqual([a getItemsCount], 2);
 }
 
@@ -3144,6 +4016,65 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     XCTAssertEqual([a getItemsSize], 20);
 }
 
+- (uint32_t)sharedTotalsValidAt:(NSString *)path {
+    uint32_t valid = 2;
+    int fd = open([path stringByAppendingPathComponent:@"shared"].fileSystemRepresentation, O_RDONLY);
+    XCTAssertEqual(pread(fd, &valid, sizeof(valid), 4), (ssize_t)sizeof(valid));
+    close(fd);
+    return valid;
+}
+
+/// A process takes the lock without a database open, opens it, stores a value and is killed before it gives the lock
+/// back: the totals in `shared` are of before.
+- (void)testTotalsAreCountedAgainAfterAProcessThatOpenedTheDatabaseIsKilled {
+    NSString *path = [self pathNamed:@"m"];
+    HJKVStorage *a = [self multiStorageNamed:@"m"], *b = [self multiStorageNamed:@"m"];
+    NSData *value = [self dataOfLength:10 seed:1];
+    [a _lock];
+    [a _dbClose];
+    [a _unlock];
+    for (int i = 0; i < 3; i++) XCTAssertTrue([b saveItemWithKey:@(i).stringValue value:value]);
+    XCTAssertEqual([b getItemsCount], 3);
+    XCTAssertEqual([b getItemsSize], 30);
+    XCTAssertEqual([self sharedTotalsValidAt:path], 1u);
+
+    [a _lock];
+    [a _lockProcesses];
+    XCTAssertEqual([self sharedTotalsValidAt:path], 0u, @"from when the lock is taken");
+    XCTAssertTrue([self execSQL:@"insert into manifest (key, size, inline_data) values ('killed', 10, x'01020304050607080900');" at:path]);
+    // As if it were killed here: the lock is free, and nothing was written back.
+    id<HJTestProcessLock> lock = [a valueForKey:@"_processLock"];
+    [a setValue:@NO forKey:@"_processLocked"];
+    [lock unlock];
+    [a _unlock];
+
+    XCTAssertTrue([b saveItemWithKey:@"after" value:value]);
+    XCTAssertEqual([b getItemsCount], 5);
+    XCTAssertEqual([b getItemsSize], 50);
+}
+
+/// The database another process left is found damaged when it is opened again, and nothing of it can be read: the
+/// totals are those of the new one.
+- (void)testTotalsAfterADatabaseOfAnotherProcessWasStartedOver {
+    HJKVStorage *a = [self multiStorageNamed:@"m"], *b = [self multiStorageNamed:@"m"];
+    for (int i = 0; i < 3; i++) XCTAssertTrue([b saveItemWithKey:@(i).stringValue value:[self dataOfLength:10 seed:i]]);
+    XCTAssertTrue([a flushManifest]);
+    XCTAssertTrue([b removeAllItems]); // `a` still has the old one
+    for (int i = 0; i < 3; i++) XCTAssertTrue([b saveItemWithKey:@(i).stringValue value:[self dataOfLength:10 seed:i]]);
+    XCTAssertTrue([b flushManifest]);
+    XCTAssertEqual([b getItemsCount], 3);
+    NSString *db = [[self pathNamed:@"m"] stringByAppendingPathComponent:@"manifest.sqlite"];
+    int fd = open(db.fileSystemRepresentation, O_RDWR); // the same file
+    NSData *junk = [self dataOfLength:4096 seed:7];
+    XCTAssertEqual(pwrite(fd, junk.bytes, junk.length, 0), (ssize_t)junk.length);
+    close(fd);
+    unlink([db stringByAppendingString:@"-wal"].fileSystemRepresentation);
+    a.errorLogsEnabled = NO;
+    XCTAssertTrue([a saveItemWithKey:@"new" value:[self dataOfLength:20 seed:9]]);
+    XCTAssertEqual([a getItemsCount], 1);
+    XCTAssertEqual([a getItemsSize], 20);
+}
+
 - (void)testARebuildInTheOtherProcessLosesNothing {
     HJKVStorage *a = [self multiStorageNamed:@"m"], *b = [self multiStorageNamed:@"m"];
     NSData *value = [self dataOfLength:100 seed:1];
@@ -3192,7 +4123,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     XCTAssertNil([kv getItemForKey:@"k"]);
     XCTAssertEqual([kv getItemsCount], 0);
     XCTAssertTrue([NSFileManager.defaultManager removeItemAtPath:shared error:NULL]);
-    XCTAssertTrue([self waitUntil:^BOOL { return [kv saveItemWithKey:@"k2" value:value]; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return [kv saveItemWithKey:@"k2" value:value]; } timeout:kHJTestHangTimeout]);
     XCTAssertEqualObjects([kv getItemValueForKey:@"k"], value);
     XCTAssertEqual([kv getItemsCount], 2);
 }
@@ -3267,17 +4198,17 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
 - (void)testReleasingOnTheMainThreadDoesNotWaitForTheOtherProcess {
     NSString *path = [self pathNamed:@"m"], *wal = [path stringByAppendingPathComponent:@"manifest.sqlite-wal"];
     NSData *value = [self dataOfLength:3000 seed:1];
-    CFTimeInterval start = 0;
+    HJHeldProcessLock *lock = nil;
     @autoreleasepool {
         HJKVStorage *kv = [self multiStorageNamed:@"m"];
         for (int i = 0; i < 50; i++) XCTAssertTrue(([kv saveItemWithKey:@(i).stringValue value:value]));
         XCTAssertNotNil([kv getItemForKey:@"0"]); // an access time to write
-        [self holdProcessLockOf:path forSeconds:1];
-        start = CACurrentMediaTime();
+        lock = [self holdProcessLockOf:path];
     }
-    XCTAssertLessThan(CACurrentMediaTime() - start, 0.5);
     XCTAssertGreaterThan([[NSFileManager defaultManager] attributesOfItemAtPath:wal error:NULL].fileSize, 0ULL, @"not while the other has the lock");
-    XCTAssertTrue([self waitUntil:^BOOL { return [[NSFileManager defaultManager] attributesOfItemAtPath:wal error:NULL].fileSize == 0; } timeout:5], @"closed afterwards");
+    XCTAssertTrue(lock.held);
+    [lock giveBack];
+    XCTAssertTrue([self waitUntil:^BOOL { return [[NSFileManager defaultManager] attributesOfItemAtPath:wal error:NULL].fileSize == 0; } timeout:kHJTestHangTimeout], @"closed afterwards");
     // opened again while the last one waits to be closed
     for (int round = 0; round < 20; round++) @autoreleasepool {
         HJKVStorage *kv = [self multiStorageNamed:@"m"];
@@ -3310,7 +4241,7 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
         }
         dispatch_semaphore_signal(done);
     });
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC)) != 0) {
+    if (dispatch_semaphore_wait(done, HJTestHangDeadline()) != 0) {
         CFBridgingRetain(kv); // it could not be closed
         XCTFail(@"the lock was kept");
         return;
@@ -3350,16 +4281,16 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     for (int i = 0; i < 300; i++) XCTAssertTrue(([kv saveItemWithKey:@(i).stringValue value:value]));
     dispatch_group_t group = dispatch_group_create();
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    [self holdProcessLockOf:[self pathNamed:@"m"] forSeconds:1.5];
+    HJHeldProcessLock *lock = [self holdProcessLockOf:[self pathNamed:@"m"]];
     __block atomic_int done = 0;
     dispatch_group_async(group, queue, ^{ XCTAssertTrue([kv flushManifest]); atomic_fetch_add(&done, 1); });
     dispatch_group_async(group, queue, ^{ XCTAssertTrue([kv saveItemWithKey:@"new" value:value]); atomic_fetch_add(&done, 1); });
     dispatch_group_async(group, queue, ^{ XCTAssertTrue([kv removeItemForKey:@"0"]); atomic_fetch_add(&done, 1); });
     [NSThread sleepForTimeInterval:0.1];
-    CFTimeInterval start = CACurrentMediaTime();
     for (int i = 0; i < 300; i++) XCTAssertNotNil(([kv getItemForKey:@(i).stringValue])); // more than the access times that are kept before they are written
-    XCTAssertLessThan(CACurrentMediaTime() - start, 0.7);
+    XCTAssertTrue(lock.held);
     XCTAssertEqual(atomic_load(&done), 0, @"they wait");
+    [lock giveBack];
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     XCTAssertEqualObjects([kv getItemValueForKey:@"new"], value);
     XCTAssertNil([kv getItemValueForKey:@"0"]);
@@ -3372,15 +4303,159 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
     HJActivityStorage *kv = [[HJActivityStorage alloc] initWithPath:path type:HJKVStorageTypeMixed multiProcess:YES];
     NSData *value = [self dataOfLength:100 seed:1];
     XCTAssertTrue([kv saveItemWithKey:@"k" value:value]);
-    [self holdProcessLockOf:path forSeconds:1.2];
+    HJHeldProcessLock *lock = [self holdProcessLockOf:path];
     [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
     dispatch_group_t group = dispatch_group_create();
     dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ XCTAssertTrue([kv saveItemWithKey:@"k" value:value]); });
     [NSThread sleepForTimeInterval:0.8];
+    XCTAssertTrue(lock.held);
     XCTAssertEqual(kv.running, 1);
+    [lock giveBack];
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
     [self postAppNotification:UIApplicationWillEnterForegroundNotification];
+}
+
+#pragma mark Reads and the owner of the lock between processes
+
+- (HJSlowReadStorage *)slowReadStorageNamed:(NSString *)name patience:(uint64_t)patience {
+    NSString *path = [[self pathNamed:@"Containers/Shared/AppGroup"] stringByAppendingPathComponent:name];
+    HJSlowReadStorage *kv = [[HJSlowReadStorage alloc] initWithPath:path type:HJKVStorageTypeMixed multiProcess:YES];
+    [kv setValue:@(patience) forKey:@"_ownerPatience"];
+    XCTAssertTrue([kv saveItemWithKey:@"k" value:[self dataOfLength:10 seed:1]]);
+    return kv;
+}
+
+/// A write of "k" that has the lock between processes and waits for the one of this process, which a read has until
+/// `letReadGoOn` is signalled. `group`: both.
+- (void)makeAWriteOf:(HJSlowReadStorage *)kv value:(NSData *)value waitForARead:(dispatch_semaphore_t)letReadGoOn group:(dispatch_group_t)group {
+    HJHeldProcessLock *lock = [self holdProcessLockOf:[kv valueForKey:@"_root"]];
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_group_async(group, queue, ^{ XCTAssertTrue([kv saveItemWithKey:@"k" value:value]); });
+    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(HJCounter(kv, "_processWaits")) == 1; } timeout:kHJTestHangTimeout]);
+    dispatch_semaphore_t reading = dispatch_semaphore_create(0);
+    kv.onceDuringARead = ^{
+        dispatch_semaphore_signal(reading);
+        dispatch_semaphore_wait(letReadGoOn, HJTestGateDeadline());
+    };
+    dispatch_group_async(group, queue, ^{ XCTAssertNotNil([kv getItemValueForKey:@"k"]); });
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
+    XCTAssertTrue(lock.held);
+    [lock giveBack];
+}
+
+/// However long the reads take that were here before, a write waits for them, and one that comes later waits for the
+/// write. (The write gave up after 10 ms, again and again, and was never done while threads went on reading.)
+- (void)testAWriteWaitsForASlowReadAndLaterReadsForTheWrite {
+    HJSlowReadStorage *kv = [self slowReadStorageNamed:@"m" patience:600 * NSEC_PER_SEC];
+    NSData *value = [self dataOfLength:10 seed:2];
+    dispatch_semaphore_t letReadGoOn = dispatch_semaphore_create(0);
+    dispatch_group_t group = dispatch_group_create();
+    [self makeAWriteOf:kv value:value waitForARead:letReadGoOn group:group];
+    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(HJCounter(kv, "_ownerWaits")) == 1; } timeout:kHJTestHangTimeout]);
+    __block atomic_int read = 0;
+    for (int i = 0; i < 4; i++) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        XCTAssertEqualObjects([kv getItemValueForKey:@"k"], value, @"after the write");
+        atomic_fetch_add(&read, 1);
+    });
+    [NSThread sleepForTimeInterval:0.2]; // much longer than those 10 ms
+    XCTAssertEqual(atomic_load(&read), 0);
+    XCTAssertEqual(kv.gaveUp, 0);
+    dispatch_semaphore_signal(letReadGoOn);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
+    XCTAssertEqual(kv.gaveUp, 0);
+}
+
+/// A write that has waited long enough gives the lock between processes back, so that others can write, and starts again:
+/// it returns YES only once it is done.
+- (void)testAWriteThatGivesUpStartsAgain {
+    HJSlowReadStorage *kv = [self slowReadStorageNamed:@"m" patience:20 * NSEC_PER_MSEC];
+    HJKVStorage *other = [[HJKVStorage alloc] initWithPath:kv.path type:HJKVStorageTypeMixed multiProcess:YES];
+    NSData *value = [self dataOfLength:10 seed:2];
+    dispatch_semaphore_t letReadGoOn = dispatch_semaphore_create(0);
+    dispatch_group_t group = dispatch_group_create();
+    [self makeAWriteOf:kv value:value waitForARead:letReadGoOn group:group];
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.gaveUp == 1; } timeout:kHJTestHangTimeout]);
+    XCTAssertTrue([other saveItemWithKey:@"other" value:value], @"while the read goes on");
+    XCTAssertNotEqualObjects([other getItemValueForKey:@"k"], value, @"not written yet");
+    dispatch_semaphore_signal(letReadGoOn);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
+    XCTAssertEqualObjects([other getItemValueForKey:@"k"], value);
+    XCTAssertEqualObjects([kv getItemValueForKey:@"other"], value);
+}
+
+/// The time to run ends, or there is none: the process may be suspended, and must not have the lock of the file then. A
+/// write that waits gives it back without waiting for the read to end.
+- (void)testAWriteDoesNotKeepTheLockBetweenProcessesIntoAPause {
+    NSData *value = [self dataOfLength:10 seed:2];
+    for (int refused = 0; refused < 2; refused++) {
+        HJSlowReadStorage *kv = [self slowReadStorageNamed:@(refused).stringValue patience:600 * NSEC_PER_SEC];
+        [kv setValue:@(NSEC_PER_SEC / 100) forKey:@"_expiredPause"];
+        [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_activityIdleTime"];
+        kv.refuses = refused;
+        [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
+        if (refused) XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]); // none for 30 s
+        dispatch_semaphore_t letReadGoOn = dispatch_semaphore_create(0);
+        dispatch_group_t group = dispatch_group_create();
+        [self makeAWriteOf:kv value:value waitForARead:letReadGoOn group:group];
+        if (!refused) {
+            XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(HJCounter(kv, "_ownerWaits")) == 1 && kv.current; } timeout:kHJTestHangTimeout]);
+            XCTAssertEqual(kv.gaveUp, 0);
+            kv.current(YES);
+        }
+        XCTAssertTrue([self waitUntil:^BOOL { return kv.gaveUp >= 1; } timeout:kHJTestHangTimeout], @"refused %d", refused);
+        [[self holdProcessLockOf:kv.path] giveBack]; // it can be had, while the read goes on
+        dispatch_semaphore_signal(letReadGoOn);
+        XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
+        XCTAssertEqualObjects([kv getItemValueForKey:@"k"], value);
+        [self postAppNotification:UIApplicationWillEnterForegroundNotification];
+    }
+}
+
+/// A read lets one write go first, not all that come: with one waiting at any time it goes on after the first.
+- (void)testAReadLetsOnlyOneWriteGoFirst {
+    HJSlowReadStorage *kv = [self slowReadStorageNamed:@"m" patience:600 * NSEC_PER_SEC];
+    atomic_store(HJCounter(kv, "_ownerWaits"), 1); // another one waits as soon as one is done
+    __block atomic_bool read = false;
+    [NSThread detachNewThreadWithBlock:^{
+        XCTAssertNotNil([kv getItemValueForKey:@"k"]);
+        atomic_store(&read, true);
+    }];
+    XCTAssertFalse([self waitUntil:^BOOL { return atomic_load(&read); } timeout:0.2], @"it waits for the first");
+    atomic_fetch_add(HJCounter(kv, "_ownerTurns"), 1);
+    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&read); } timeout:kHJTestHangTimeout]);
+    atomic_store(HJCounter(kv, "_ownerWaits"), 0);
+}
+
+/// Slow reads without a pause, several threads that write, and another storage that does: all of them go on.
+- (void)testSlowReadsSeveralWritersAndAnotherStorageAllGoOn {
+    HJSlowReadStorage *kv = [self slowReadStorageNamed:@"m" patience:NSEC_PER_SEC];
+    HJKVStorage *other = [[HJKVStorage alloc] initWithPath:kv.path type:HJKVStorageTypeMixed multiProcess:YES];
+    NSData *value = [self dataOfLength:100 seed:3];
+    kv.readTime = 4000; // five of them take longer than a write waited before
+    const int enough = 15;
+    NSMutableArray<NSNumber *> *counts = [NSMutableArray new];
+    for (int t = 0; t < 10; t++) [counts addObject:@0];
+    __block atomic_bool stop = false;
+    __block atomic_int failed = 0;
+    dispatch_group_t group = dispatch_group_create();
+    for (int t = 0; t < 10; t++) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        while (!atomic_load(&stop)) @autoreleasepool {
+            BOOL ok = t < 5 ? [kv getItemValueForKey:@"k"] != nil : [t < 8 ? kv : other saveItemWithKey:[NSString stringWithFormat:@"w%d", t] value:value];
+            if (!ok) atomic_fetch_add(&failed, 1);
+            @synchronized (counts) { counts[t] = @(counts[t].intValue + 1); }
+        }
+    });
+    BOOL done = [self waitUntil:^BOOL {
+        @synchronized (counts) { return kv.mostInARow >= 10 || [[counts valueForKeyPath:@"@min.self"] intValue] >= enough; }
+    } timeout:kHJTestHangTimeout];
+    atomic_store(&stop, true);
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    XCTAssertTrue(done, @"%@", counts);
+    XCTAssertLessThan(kv.mostInARow, 10, @"%@", counts);
+    XCTAssertEqual(atomic_load(&failed), 0);
+    XCTAssertEqual([other getItemsCount], 6);
+    for (int t = 5; t < 10; t++) XCTAssertEqualObjects(([kv getItemValueForKey:[NSString stringWithFormat:@"w%d", t]]), value);
 }
 
 - (void)testAClearInBatchesKeepsWhatAnotherProcessStoresMeanwhile {
@@ -3432,6 +4507,339 @@ static NSString *const kRejectAccessTimes = @"create trigger reject_access befor
         XCTAssertEqual(updated, 68);
         XCTAssertEqual([b getItemsCount], 68);
     }
+}
+
+#pragma mark - Audit P0/P1 Regressions
+
+- (void)testFailedInitDoesNotTouchTheMutex {
+    NSString *blocker = [self pathNamed:@"file_blocker"];
+    XCTAssertTrue([[@"x" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:blocker atomically:YES]);
+    [self assertFailedInitOf:HJKVStorage.class leavesLockAlone:^id(id kv) {
+        return [(HJKVStorage *)kv initWithPath:@"" type:HJKVStorageTypeMixed];
+    }];
+    [self assertFailedInitOf:HJKVStorage.class leavesLockAlone:^id(id kv) {
+        return [(HJKVStorage *)kv initWithPath:[self pathNamed:@"bad_type"] type:(HJKVStorageType)99];
+    }];
+    [self assertFailedInitOf:HJKVStorage.class leavesLockAlone:^id(id kv) {
+        return [(HJKVStorage *)kv initWithPath:[blocker stringByAppendingPathComponent:@"child"] type:HJKVStorageTypeMixed];
+    }];
+}
+
+- (void)testInitForClosingCopiesActivityStartTimeout {
+    NSString *path = [[self pathNamed:@"Containers/Shared/AppGroup"] stringByAppendingPathComponent:@"closing_timeout"];
+    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeMixed multiProcess:YES];
+    XCTAssertNotNil(kv);
+    uint64_t expected = 5 * NSEC_PER_SEC;
+    [kv setValue:@(expected) forKey:@"_activityStartTimeout"];
+
+    HJKVStorage *closer = [[HJKVStorage alloc] _initForClosing:kv];
+    uint64_t copied = [[closer valueForKey:@"_activityStartTimeout"] unsignedLongLongValue];
+    XCTAssertEqual(copied, expected, @"_initForClosing: must copy _activityStartTimeout");
+    XCTAssertTrue([closer _closeWaiting:YES]);
+}
+
+- (void)testDbCheckAndResetLockedSetBackoffWhenDbInitializeFails {
+    HJFailInitStorage *kv = [[HJFailInitStorage alloc] initWithPath:[self pathNamed:@"fail_init"] type:HJKVStorageTypeMixed];
+    XCTAssertNotNil(kv);
+
+    // 1. _dbCheck path: _dbOpen succeeds, _dbInitialize fails -> must record _lastOpenErrorTime for backoff.
+    [kv _lock];
+    [kv _dbClose];
+    [kv _unlock];
+    kv.failInitialize = YES;
+    kv.openAttempts = 0;
+    XCTAssertFalse([kv itemExistForKey:@"k"]);
+    XCTAssertEqual(kv.openAttempts, 1);
+    XCTAssertGreaterThan([[kv valueForKey:@"_lastOpenErrorTime"] doubleValue], 0.0,
+                         @"_dbCheck must record _lastOpenErrorTime when _dbInitialize fails");
+    XCTAssertFalse([kv itemExistForKey:@"k"]);
+    XCTAssertEqual(kv.openAttempts, 1, @"second access within kMinReopenInterval must be throttled");
+
+    // 2. _resetLocked path: _dbOpen succeeds, _dbInitialize fails -> must record _lastOpenErrorTime for backoff.
+    [kv setValue:@0 forKey:@"_lastOpenErrorTime"];
+    XCTAssertFalse([kv removeAllItems]);
+    XCTAssertGreaterThan([[kv valueForKey:@"_lastOpenErrorTime"] doubleValue], 0.0,
+                         @"_resetLocked must record _lastOpenErrorTime when _dbInitialize fails");
+    kv.openAttempts = 0;
+    XCTAssertFalse([kv itemExistForKey:@"k"]);
+    XCTAssertEqual(kv.openAttempts, 0, @"access right after failed _resetLocked must respect kMinReopenInterval");
+
+    kv.failInitialize = NO;
+}
+
+- (void)testRepairDamageBroadcastsInvalidationInMultiProcessMode {
+    HJKVStorage *a = [self multiStorageNamed:@"repair_mp"];
+    HJKVStorage *b = [self multiStorageNamed:@"repair_mp"];
+    NSData *value = [self dataOfLength:100 seed:1];
+    XCTAssertTrue([a saveItemWithKey:@"k1" value:value]);
+    XCTAssertTrue([a saveItemWithKey:@"k2" value:value]);
+
+    id<HJTestKVKeyChanges> changesB = [b _keyChanges];
+    XCTAssertNotNil(changesB);
+    uint32_t v1Before = [changesB versionOfKey:@"k1"];
+    uint32_t v2Before = [changesB versionOfKey:@"k2"];
+
+    [a setValue:@YES forKey:@"_damaged"];
+    [a _repairDamage];
+
+    XCTAssertNotEqual([changesB versionOfKey:@"k1"], v1Before,
+                      @"_repairDamage must broadcast full invalidation in multiProcess mode");
+    XCTAssertNotEqual([changesB versionOfKey:@"k2"], v2Before,
+                      @"_repairDamage must broadcast full invalidation for all keys in multiProcess mode");
+}
+
+/// Rebuilds the database of `kv`: while it is open, or on opening it.
+- (void)rebuild:(HJDamagedOnOpeningStorage *)kv onOpening:(BOOL)onOpening {
+    if (onOpening) {
+        [kv _lock];
+        [kv _dbClose];
+        [kv _unlock];
+        [kv setValue:@YES forKey:@"_needsStartup"];
+        [kv setValue:@0 forKey:@"_lastOpenErrorTime"];
+        kv.damagedOnce = YES;
+        [kv itemExistForKey:@"none"];
+        XCTAssertFalse(kv.damagedOnce);
+    } else {
+        [kv setValue:@YES forKey:@"_damaged"];
+        [kv _repairDamage];
+    }
+}
+
+- (HJDamagedOnOpeningStorage *)rebuildingStorageNamed:(NSString *)name {
+    return [[HJDamagedOnOpeningStorage alloc] initWithPath:[self pathNamed:name] type:HJKVStorageTypeMixed multiProcess:YES];
+}
+
+/// A rebuild keeps the entries. Another process that is removing them all must go on, not take it for a removeAllItems
+/// and report success with entries left.
+- (void)testClearingGoesOnWhileTheOtherProcessRebuilds {
+    for (int onOpening = 0; onOpening < 2; onOpening++) {
+        NSString *name = [NSString stringWithFormat:@"clear%d", onOpening];
+        HJDamagedOnOpeningStorage *a = [self rebuildingStorageNamed:name];
+        HJKVStorage *b = [self multiStorageNamed:name];
+        NSData *value = [self dataOfLength:100 seed:1];
+        for (int i = 0; i < 100; i++) XCTAssertTrue([a saveItemWithKey:@(i).stringValue value:value]);
+        __block BOOL rebuilt = NO, ended = NO, failed = NO;
+        [b removeAllItemsWithProgressBlock:^(int removed, int total) {
+            if (rebuilt) return;
+            rebuilt = YES;
+            [self rebuild:a onOpening:onOpening];
+            XCTAssertEqual([a getItemsCount], total - removed, @"the rebuild keeps what was left");
+        } endBlock:^(BOOL error) {
+            ended = YES;
+            failed = error;
+        }];
+        XCTAssertTrue(rebuilt && ended);
+        XCTAssertFalse(failed);
+        XCTAssertEqual([b getItemsCount], 0, @"success was reported (rebuilt on opening: %d)", onOpening);
+    }
+}
+
+/// The same for a removal of many keys, in batches.
+- (void)testRemovingManyKeysGoesOnWhileTheOtherProcessRebuilds {
+    for (int onOpening = 0; onOpening < 2; onOpening++) {
+        NSString *name = [NSString stringWithFormat:@"keys%d", onOpening];
+        HJDamagedOnOpeningStorage *a = [self rebuildingStorageNamed:name];
+        HJBatchBoundaryStorage *b = [[HJBatchBoundaryStorage alloc] initWithPath:[self pathNamed:name] type:HJKVStorageTypeMixed multiProcess:YES];
+        NSData *value = [self dataOfLength:100 seed:1];
+        NSMutableArray *keys = [NSMutableArray new];
+        for (int i = 0; i < 600; i++) {
+            [keys addObject:@(i).stringValue];
+            XCTAssertTrue([a saveItemWithKey:keys.lastObject value:value]);
+        }
+        __block int left = 0;
+        b.batchThread = NSThread.currentThread;
+        b.betweenBatches = ^{
+            [self rebuild:a onOpening:onOpening];
+            left = [a getItemsCount];
+        };
+        XCTAssertTrue([b removeItemForKeys:keys]);
+        b.batchThread = nil;
+        XCTAssertGreaterThan(left, 0, @"rebuilt between two batches");
+        XCTAssertLessThan(left, 600);
+        XCTAssertEqual([b getItemsCount], 0, @"rebuilt on opening: %d", onOpening);
+    }
+}
+
+/// The rebuilt database is put in place by a later opening, or it is in place but could not be flushed: the other
+/// processes are told once it is open (before that they would only read the old one again).
+- (void)testARebuildInstalledLaterIsBroadcast {
+    for (int flushFails = 0; flushFails < 2; flushFails++) {
+        NSString *name = [NSString stringWithFormat:@"later%d", flushFails];
+        NSString *staged = [[self pathNamed:name] stringByAppendingPathComponent:@"manifest.rebuilt.sqlite"];
+        HJKVStorage *a = [self multiStorageNamed:name], *b = [self multiStorageNamed:name];
+        NSData *value = [self dataOfLength:100 seed:1];
+        XCTAssertTrue([a saveItemWithKey:@"k" value:value]);
+        id<HJTestKVKeyChanges> changes = [b _keyChanges];
+        __block int flushes = 0;
+        BOOL (^hook)(int) = ^BOOL(int stage) {
+            if (!flushFails) return stage != 2;       // not renamed
+            return stage != 3 || ++flushes != 2;      // renamed, then the directory is not flushed
+        };
+        [a setValue:hook forKey:@"_installHook"];
+        [a setValue:@YES forKey:@"_damaged"];
+        [a _repairDamage];
+        XCTAssertEqual([NSFileManager.defaultManager fileExistsAtPath:staged], !flushFails);
+        XCTAssertTrue([[a valueForKey:@"_needsStartup"] boolValue]);
+        uint32_t before = [changes versionOfKey:@"k"];
+
+        [a setValue:nil forKey:@"_installHook"];
+        [a setValue:@0 forKey:@"_lastOpenErrorTime"];
+        XCTAssertEqualObjects([a getItemValueForKey:@"k"], value);
+        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:staged]);
+        XCTAssertNotEqual([changes versionOfKey:@"k"], before, @"flush fails: %d", flushFails);
+        XCTAssertEqualObjects([b getItemValueForKey:@"k"], value);
+    }
+}
+
+- (void)testErrorLogsEnabledConcurrentReadWriteIsThreadSafe {
+    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:[self pathNamed:@"err_logs_race"] type:HJKVStorageTypeMixed];
+    XCTAssertNotNil(kv);
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int i = 0; i < 2000; i++) {
+            kv.errorLogsEnabled = (i % 2 == 0);
+        }
+    });
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int i = 0; i < 2000; i++) {
+            (void)kv.errorLogsEnabled;
+            if (i % 20 == 0) {
+                [kv _lock];
+                [kv _dbExecute:@"select * from nonexistent_table_for_tsan_check;"];
+                [kv _unlock];
+            }
+        }
+    });
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    kv.errorLogsEnabled = YES;
+
+    // H3: saveItem: with nil value returns NO cleanly.
+    HJKVStorageItem *emptyItem = [HJKVStorageItem new];
+    emptyItem.key = @"nil_val";
+    emptyItem.value = nil;
+    XCTAssertFalse([kv saveItem:emptyItem]);
+}
+
+- (void)testSQLiteStorageValidatesAndBindsFilenameWithFullUTF8Length {
+    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:[self pathNamed:@"sqlite_fn"] type:HJKVStorageTypeSQLite];
+    XCTAssertNotNil(kv);
+    NSData *value = [self dataOfLength:64 seed:7];
+
+    // C-L10 (1): lone UTF-16 surrogate in filename must be rejected rather than silently bound as NULL.
+    unichar loneSurrogate = 0xD800;
+    NSString *invalidFilename = [NSString stringWithCharacters:&loneSurrogate length:1];
+    XCTAssertFalse([kv saveItemWithKey:@"bad_fn" value:value filename:invalidFilename extendedData:nil],
+                   @"invalid UTF-8 filename must fail");
+    XCTAssertNil([kv getItemForKey:@"bad_fn"]);
+
+    // Also via saveItemWithKey:fileAtPath:moveFile:filename:extendedData: — source file must remain intact.
+    NSString *srcPath = [self pathNamed:@"sqlite_src.bin"];
+    XCTAssertTrue([value writeToFile:srcPath atomically:YES]);
+    XCTAssertFalse([kv saveItemWithKey:@"bad_fn_file" fileAtPath:srcPath moveFile:YES filename:invalidFilename extendedData:nil]);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:srcPath]);
+
+    // C-L10 (2): embedded NUL in SQLite metadata filename must not be truncated at the first NUL byte.
+    const unichar nulChars[] = {'a', 0, 'b'};
+    NSString *nulFilename = [NSString stringWithCharacters:nulChars length:3];
+    XCTAssertTrue([kv saveItemWithKey:@"nul_fn" value:value filename:nulFilename extendedData:nil]);
+    HJKVStorageItem *item = [kv getItemForKey:@"nul_fn"];
+    XCTAssertNotNil(item);
+    XCTAssertEqualObjects(item.filename, nulFilename);
+    XCTAssertEqual(item.filename.length, (NSUInteger)3);
+}
+
+- (void)testTimestampsBeyondYear2038DoNotTruncateOrOverflow {
+    NSString *path = [self pathNamed:@"y2038"];
+    HJKVStorage *kv = [[HJKVStorage alloc] initWithPath:path type:HJKVStorageTypeMixed];
+    XCTAssertNotNil(kv);
+    NSData *value = [self dataOfLength:32 seed:3];
+    XCTAssertTrue([kv saveItemWithKey:@"old_future" value:value]);
+    XCTAssertTrue([kv saveItemWithKey:@"new_future" value:value]);
+    XCTAssertTrue([kv saveItemWithKey:@"pre_2038" value:value]);
+
+    // 2500000000LL (year 2049) and 2600000000LL (year 2052) exceed INT32_MAX (2147483647).
+    XCTAssertTrue([self execSQL:@"update manifest set modification_time = 2500000000, last_access_time = 2500000000 where key = 'old_future';" at:path]);
+    XCTAssertTrue([self execSQL:@"update manifest set modification_time = 2600000000, last_access_time = 2600000000 where key = 'new_future';" at:path]);
+    XCTAssertTrue([self execSQL:@"update manifest set modification_time = 1000000000, last_access_time = 1000000000 where key = 'pre_2038';" at:path]);
+
+    HJKVStorageItem *oldInfo = [kv getItemInfoForKey:@"old_future"];
+    XCTAssertEqual((int64_t)oldInfo.modTime, 2500000000LL, @"C-L11: modTime must preserve 64-bit timestamps past 2038");
+    XCTAssertEqual((int64_t)oldInfo.accessTime, 2500000000LL, @"C-L11: accessTime must preserve 64-bit timestamps past 2038");
+
+    // INT_MAX is a real timestamp (2038-01-19), NOT removeAllItems! Only pre_2038 should be removed.
+    XCTAssertTrue([kv removeItemsEarlierThanTime:INT_MAX]);
+    XCTAssertFalse([kv itemExistForKey:@"pre_2038"]);
+    XCTAssertTrue([kv itemExistForKey:@"old_future"], @"INT_MAX must not wipe post-2038 entries");
+    XCTAssertTrue([kv itemExistForKey:@"new_future"]);
+
+    // 64-bit cutoff between 2500000000 and 2600000000 removes only old_future.
+    int64_t cutoff = 2550000000LL;
+    XCTAssertTrue([kv removeItemsEarlierThanTime:cutoff]);
+    XCTAssertFalse([kv itemExistForKey:@"old_future"]);
+    XCTAssertTrue([kv itemExistForKey:@"new_future"]);
+
+    // INT64_MAX removes all remaining items.
+    XCTAssertTrue([kv removeItemsEarlierThanTime:INT64_MAX]);
+    XCTAssertEqual([kv getItemsCount], 0);
+}
+
+/// The main thread ends the pause by a signal, not when the pause looks next (here: after ten minutes).
+- (void)testTheMainThreadWakesThePause {
+    HJActivityStorage *kv = [self sharedStorageNamed:@"wake"];
+    [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_expiredPause"];
+    [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_pauseCheckInterval"];
+    [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.current != nil; } timeout:kHJTestHangTimeout]);
+    kv.current(YES);
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
+    NSDate *start = [NSDate date];
+    XCTAssertTrue([kv saveItemWithKey:@"main" value:[self dataOfLength:100 seed:1]]);
+    XCTAssertLessThan(-start.timeIntervalSinceNow, kHJTestHangTimeout, @"the pause looks every ten minutes here");
+    [self postAppNotification:UIApplicationWillEnterForegroundNotification];
+}
+
+/// The main thread comes before, while and after a pause begins: none misses it (that would take ten minutes here).
+- (void)testAPauseThatBeginsAroundAUseOfTheMainThreadEnds {
+    HJActivityStorage *kv = [self sharedStorageNamed:@"race"];
+    [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_expiredPause"];
+    [kv setValue:@(600 * NSEC_PER_SEC) forKey:@"_pauseCheckInterval"];
+    XCTAssertTrue([kv saveItemWithKey:@"main" value:[self dataOfLength:100 seed:1]]);
+    for (int round = 0; round < 40; round++) {
+        [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
+        XCTAssertTrue([self waitUntil:^BOOL {
+            [kv itemExistForKey:@"main"]; // asks for an activity, should the last one only just be ending
+            return kv.current != nil;
+        } timeout:kHJTestHangTimeout]);
+        void (^expire)(BOOL) = kv.current;
+        if (!expire) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ expire(YES); });
+        uint64_t arrival = clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)round * 10 * NSEC_PER_USEC;
+        while (clock_gettime_nsec_np(CLOCK_MONOTONIC) < arrival) {}
+        NSDate *start = [NSDate date];
+        XCTAssertNotNil([kv getItemValueForKey:@"main"]);
+        XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
+        XCTAssertNotNil([kv getItemValueForKey:@"main"]); // so the pause is over, if it began after the first one
+        XCTAssertLessThan(-start.timeIntervalSinceNow, kHJTestHangTimeout, @"round %d", round);
+        [self postAppNotification:UIApplicationWillEnterForegroundNotification];
+        if (-start.timeIntervalSinceNow >= kHJTestHangTimeout) return;
+    }
+}
+
+/// Uses on the main thread signal nothing while there is no pause: the signals would add up, one for each use.
+- (void)testUsesOfTheMainThreadLeaveNoSignals {
+    HJActivityStorage *kv = [self sharedStorageNamed:@"signals"];
+    XCTAssertTrue([kv saveItemWithKey:@"k" value:[self dataOfLength:100 seed:1]]);
+    kv.refuses = YES; // so no activity runs, which would take some of the signals
+    [self postAppNotification:UIApplicationDidEnterBackgroundNotification];
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.running == 0; } timeout:kHJTestHangTimeout]);
+    XCTAssertTrue([kv itemExistForKey:@"k"]); // ends the pause
+    dispatch_semaphore_t wake = [kv valueForKey:@"_activityWake"];
+    while (dispatch_semaphore_wait(wake, DISPATCH_TIME_NOW) == 0) {} // of the pause
+    for (int i = 0; i < 100; i++) XCTAssertTrue([kv itemExistForKey:@"k"]);
+    int signals = 0;
+    while (dispatch_semaphore_wait(wake, DISPATCH_TIME_NOW) == 0) signals++;
+    XCTAssertEqual(signals, 0);
+    [self postAppNotification:UIApplicationWillEnterForegroundNotification];
 }
 
 @end

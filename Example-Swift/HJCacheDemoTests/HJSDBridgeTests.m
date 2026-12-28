@@ -8,12 +8,23 @@
 
 #import "HJCacheTestCase.h"
 #import <stdatomic.h>
+#import <sys/stat.h>
 
 #if __has_include(<HJCache/HJCacheSDBridge.h>)
 #import <HJCache/HJCacheSDBridge.h>
 #else
 #import "HJCacheSDBridge.h"
 #endif
+
+@interface HJDiskCache (HJTestFailedClear)
+- (BOOL)_setValue:(NSData *)value filename:(NSString *)filename extendedData:(NSData *)extendedData forKey:(NSString *)key;
+- (void)_writeAsync:(dispatch_block_t)block;
+@end
+
+@interface HJCommonCache (HJTestFailedClear)
+- (id)_beginWriteTokenForKey:(NSString *)key memoryObject:(id)object cost:(NSUInteger)cost updateMemory:(BOOL)updateMemory;
+- (void)_finishWriteToken:(id)token diskChange:(BOOL (^)(void))diskChange;
+@end
 
 @interface HJSDBridgeTests : HJCacheTestCase
 @end
@@ -69,7 +80,7 @@
     if (image == self.gated) {
         atomic_store(&_holding, true);
         dispatch_semaphore_signal(self.gatedStarted);
-        dispatch_semaphore_wait(self.go, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(self.go, HJTestGateDeadline());
         atomic_store(&_holding, false);
     } else if (atomic_load(&_holding)) {
         atomic_fetch_add(&_others, 1);
@@ -124,24 +135,26 @@
     SDImageCacheConfig *config = [SDImageCacheConfig new];
     config.maxMemoryCount = 3;
     HJMemoryCache *cache = [[HJMemoryCache alloc] initWithConfig:config];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     
     for (int i = 0; i < 6; i++) {
         [cache setObject:@(i) forKey:@(i) cost:1];
     }
     
-    XCTAssertTrue([self waitUntil:^BOOL { return cache.totalCount <= 3; } timeout:3]);
+    XCTAssertTrue([self waitUntil:^BOOL { return cache.totalCount <= 3; } timeout:kHJTestHangTimeout]);
 }
 
 - (void)testMemoryCostLimitIsApplied {
     SDImageCacheConfig *config = [SDImageCacheConfig new];
     config.maxMemoryCost = 100;
     HJMemoryCache *cache = [[HJMemoryCache alloc] initWithConfig:config];
+    cache.autoTrimInterval = 0; // only the trim after a write can do it
     
     for (int i = 0; i < 6; i++) {
         [cache setObject:@(i) forKey:@(i) cost:60];
     }
     
-    XCTAssertTrue([self waitUntil:^BOOL { return cache.totalCost <= 100; } timeout:3]);
+    XCTAssertTrue([self waitUntil:^BOOL { return cache.totalCost <= 100; } timeout:kHJTestHangTimeout]);
 }
 
 #pragma mark - SDDiskCache
@@ -304,32 +317,32 @@
     
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     XCTestExpectation *contains = [self expectationWithDescription:@"contains"];
     [cache containsImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^(SDImageCacheType containsCacheType) {
         XCTAssertNotEqual(containsCacheType, SDImageCacheTypeNone);
         [contains fulfill];
     }];
-    [self waitForExpectations:@[contains] timeout:5];
+    [self waitForExpectations:@[contains] timeout:kHJTestHangTimeout];
     
     XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
     [cache queryImageForKey:@"k" options:0 context:nil completion:^(UIImage *found, NSData *data, SDImageCacheType cacheType) {
         XCTAssertNotNil(found);
         [queried fulfill];
     }];
-    [self waitForExpectations:@[queried] timeout:5];
+    [self waitForExpectations:@[queried] timeout:kHJTestHangTimeout];
     
     XCTestExpectation *removed = [self expectationWithDescription:@"removed"];
     [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [removed fulfill]; }];
-    [self waitForExpectations:@[removed] timeout:5];
+    [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
     
     XCTestExpectation *gone = [self expectationWithDescription:@"gone"];
     [cache queryImageForKey:@"k" options:0 context:nil completion:^(UIImage *found, NSData *data, SDImageCacheType cacheType) {
         XCTAssertNil(found);
         [gone fulfill];
     }];
-    [self waitForExpectations:@[gone] timeout:5];
+    [self waitForExpectations:@[gone] timeout:kHJTestHangTimeout];
 }
 
 - (void)testQueryWithoutKeyReportsNoImage {
@@ -342,7 +355,7 @@
         [done fulfill];
     }];
     
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
 }
 
 - (void)testDiskOnlyQueryAfterMemoryIsCleared {
@@ -350,7 +363,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(32, 32) opaque:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     [cache.memoryCache removeAllObjects];
     
     XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
@@ -359,7 +372,7 @@
         [queried fulfill];
     }];
     
-    [self waitForExpectations:@[queried] timeout:5];
+    [self waitForExpectations:@[queried] timeout:kHJTestHangTimeout];
 }
 
 - (void)testCancelledQueryReportsOnceOnTheMainQueue {
@@ -367,7 +380,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(32, 32) opaque:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     XCTestExpectation *done = [self expectationWithDescription:@"done"]; // fails if fulfilled twice
     id<SDWebImageOperation> operation = [cache queryImageForKey:@"k" options:0 context:nil completion:^(UIImage *found, NSData *data, SDImageCacheType cacheType) {
@@ -378,7 +391,7 @@
     }];
     [operation cancel];
     
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]]; // a second call would show up here
 }
 
@@ -407,12 +420,12 @@
     [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{
         XCTAssertTrue([NSThread isMainThread]); [removed fulfill];
     }];
-    [self waitForExpectations:@[stored, queried, contains, removed] timeout:5];
+    [self waitForExpectations:@[stored, queried, contains, removed] timeout:kHJTestHangTimeout];
     // after the others: a clear is not held up by a store still encoding, a query asked before it can see it
     [cache clearWithCacheType:SDImageCacheTypeDisk completion:^{
         XCTAssertTrue([NSThread isMainThread]); [cleared fulfill];
     }];
-    [self waitForExpectations:@[cleared] timeout:5];
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
 }
 
 - (void)testRemoveRightAfterStoreLeavesNothing {
@@ -428,7 +441,7 @@
         [cache storeImage:image imageData:data forKey:key cacheType:SDImageCacheTypeAll completion:nil];
         [cache removeImageForKey:key cacheType:SDImageCacheTypeAll completion:^{ [removed fulfill]; }];
     }
-    [self waitForExpectations:@[removed] timeout:10];
+    [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
     
     XCTAssertEqual([cache.diskCache totalCount], 0, @"a store overtook the removal that followed it");
 }
@@ -441,7 +454,7 @@
     }
     XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
     [cache clearWithCacheType:SDImageCacheTypeDisk completion:^{ [cleared fulfill]; }];
-    [self waitForExpectations:@[cleared] timeout:10];
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
     
     XCTAssertEqual([cache.diskCache totalCount], 0);
 }
@@ -453,7 +466,7 @@
     image.sd_extendedObject = @{@"source": @"test"};
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:jpeg forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     __block UIImage *found = nil;
     __block NSData *foundData = nil;
@@ -485,7 +498,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeDisk completion:nil];
     XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
@@ -498,7 +511,7 @@
         XCTAssertEqual(type, SDImageCacheTypeNone);
         [contains fulfill];
     }];
-    [self waitForExpectations:@[queried, contains] timeout:5];
+    [self waitForExpectations:@[queried, contains] timeout:kHJTestHangTimeout];
 }
 
 - (void)testQueriesRightAfterEncodedStoresSeeThem {
@@ -516,7 +529,7 @@
             [queried fulfill];
         }];
     }
-    [self waitForExpectations:@[queried] timeout:10];
+    [self waitForExpectations:@[queried] timeout:kHJTestHangTimeout];
 }
 
 - (void)testClearThenQueryOfAnotherKeySeesTheClear {
@@ -524,7 +537,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:nil forKey:@"a" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     [cache clearWithCacheType:SDImageCacheTypeDisk completion:nil];
     XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
@@ -532,7 +545,7 @@
         XCTAssertNil(found);
         [queried fulfill];
     }];
-    [self waitForExpectations:@[queried] timeout:5];
+    [self waitForExpectations:@[queried] timeout:kHJTestHangTimeout];
 }
 
 #pragma mark - Memory / disk consistency of the SDImageCache interface
@@ -552,7 +565,7 @@
     NSData *png = UIImagePNGRepresentation(image);
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:png forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     return cache;
 }
 
@@ -563,11 +576,11 @@
     [coder arm];
     XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
     [cache queryImageForKey:@"k" options:0 context:nil completion:^(UIImage *found, NSData *data, SDImageCacheType type) { [queried fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, HJTestHangDeadline()), 0);
     XCTestExpectation *removed = [self expectationWithDescription:@"removed"];
     [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [removed fulfill]; }];
     dispatch_semaphore_signal(coder.go);
-    [self waitForExpectations:@[queried, removed] timeout:5];
+    [self waitForExpectations:@[queried, removed] timeout:kHJTestHangTimeout];
 
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"], @"a removed image came back in memory");
     XCTestExpectation *gone = [self expectationWithDescription:@"gone"];
@@ -575,7 +588,7 @@
         XCTAssertNil(found);
         [gone fulfill];
     }];
-    [self waitForExpectations:@[gone] timeout:5];
+    [self waitForExpectations:@[gone] timeout:kHJTestHangTimeout];
 }
 
 /// A query decodes the old disk data while a store of a new image completes in memory: memory keeps the new one.
@@ -585,12 +598,12 @@
     [coder arm];
     XCTestExpectation *queried = [self expectationWithDescription:@"queried"];
     [cache queryImageForKey:@"k" options:0 context:nil completion:^(UIImage *found, NSData *data, SDImageCacheType type) { [queried fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, HJTestHangDeadline()), 0);
     UIImage *newImage = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:newImage imageData:UIImagePNGRepresentation(newImage) forKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
     dispatch_semaphore_signal(coder.go);
-    [self waitForExpectations:@[queried, stored] timeout:5];
+    [self waitForExpectations:@[queried, stored] timeout:kHJTestHangTimeout];
 
     UIImage *inMemory = [cache.memoryCache objectForKey:@"k"];
     XCTAssertTrue(inMemory == nil || inMemory == newImage, @"memory holds the image the store replaced");
@@ -607,12 +620,12 @@
             dispatch_semaphore_signal(queried);
         }];
     });
-    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, HJTestHangDeadline()), 0);
     XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
     [cache clearWithCacheType:SDImageCacheTypeAll completion:^{ [cleared fulfill]; }];
     dispatch_semaphore_signal(coder.go);
-    XCTAssertEqual(dispatch_semaphore_wait(queried, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
-    [self waitForExpectations:@[cleared] timeout:5];
+    XCTAssertEqual(dispatch_semaphore_wait(queried, HJTestHangDeadline()), 0);
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
 
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"], @"a cleared image came back in memory");
 }
@@ -636,7 +649,7 @@
     XCTAssertTrue(called, @"a sync query calls back before it returns");
     XCTAssertNotNil(found, @"asked after the store: it must see it");
     XCTAssertGreaterThan(foundData.length, 0u);
-    [self waitForExpectations:@[stored] timeout:20];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 }
 
 - (void)testSyncDiskQueryRightAfterARemovalSeesIt {
@@ -644,7 +657,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:[self imageWithSize:CGSizeMake(16, 16) opaque:YES] imageData:nil forKey:@"k"
             cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     [cache storeImage:[self noiseImageWithSize:CGSizeMake(1500, 1500)] imageData:nil forKey:@"other"
             cacheType:SDImageCacheTypeDisk completion:nil]; // holds up writeQueue
@@ -666,7 +679,7 @@
         [weakCache queryImageForKey:@"k" options:SDWebImageQueryDiskDataSync context:nil cacheType:SDImageCacheTypeDisk
                      completion:^(UIImage *image, NSData *data, SDImageCacheType cacheType) { [done fulfill]; }];
     }];
-    [self waitForExpectations:@[done] timeout:20];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
 }
 
 - (void)testBridgeFilenameProviderCanRemoveTheSameKey {
@@ -682,7 +695,7 @@
     UIImage *image = [self imageWithSize:CGSizeMake(16, 16) opaque:YES];
     [cache storeImage:image imageData:UIImagePNGRepresentation(image) forKey:@"k"
             cacheType:SDImageCacheTypeAll completion:^{ [done fulfill]; }];
-    [self waitForExpectations:@[entered, done] timeout:5];
+    [self waitForExpectations:@[entered, done] timeout:kHJTestHangTimeout];
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
     XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
 }
@@ -696,10 +709,10 @@
     [cache storeImage:encoder.gated imageData:nil forKey:key cacheType:SDImageCacheTypeAll completion:^{
         [done fulfill];
     }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     [key setString:@"other"];
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertNotNil([cache.diskCache dataForKey:@"original"]);
     XCTAssertNil([cache.diskCache dataForKey:@"other"]);
 }
@@ -717,7 +730,7 @@
         probe.onDealloc = ^{
             // The common write has a sequence number and changed memory, but has not queued its disk work.
             dispatch_semaphore_signal(pending);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         };
         [cache.memoryCache setObject:probe forKey:@"k"];
     }
@@ -727,7 +740,7 @@
         XCTAssertNotNil([diskCache dataForKey:@"k"]);
         [bridgeDone fulfill];
     }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     XCTestExpectation *commonDone = [self expectationWithDescription:@"common store"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [cache storeObject:@"later" forKey:@"k" completion:^(BOOL stored) {
@@ -735,11 +748,11 @@
             [commonDone fulfill];
         }];
     });
-    XCTAssertEqual(dispatch_semaphore_wait(pending, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(pending, HJTestHangDeadline()), 0);
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[bridgeDone] timeout:5];
+    [self waitForExpectations:@[bridgeDone] timeout:kHJTestHangTimeout];
     dispatch_semaphore_signal(proceed);
-    [self waitForExpectations:@[commonDone] timeout:5];
+    [self waitForExpectations:@[commonDone] timeout:kHJTestHangTimeout];
     XCTAssertNotNil([cache.diskCache dataForKey:@"k"]);
 }
 
@@ -749,7 +762,7 @@
     [cache storeImage:[self noiseImageWithSize:CGSizeMake(1500, 1500)] imageData:nil forKey:@"k"
             cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
     [cache removeObjectForKey:@"k"];
-    [self waitForExpectations:@[stored] timeout:20];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     
     XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"], @"the removal was asked for last");
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
@@ -762,11 +775,11 @@
     XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
     [cache clearWithCacheType:SDImageCacheTypeDisk completion:^{ [cleared fulfill]; }];
     [cache setObject:@"value" forKey:@"b"];
-    [self waitForExpectations:@[cleared] timeout:20];
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
     
     XCTestExpectation *flushed = [self expectationWithDescription:@"flushed"];
     [cache.diskCache removeObjectForKey:@"none" withBlock:^(NSString *key) { [flushed fulfill]; }]; // behind queued writes
-    [self waitForExpectations:@[flushed] timeout:20];
+    [self waitForExpectations:@[flushed] timeout:kHJTestHangTimeout];
     XCTAssertTrue([cache.diskCache containsObjectForKey:@"b"], @"asked after the clear: it must survive the wipe");
     XCTAssertFalse([cache.diskCache containsObjectForKey:@"a"], @"asked before the clear");
 }
@@ -777,7 +790,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:[self imageWithSize:CGSizeMake(16, 16) opaque:YES] imageData:nil forKey:@"k"
             cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertTrue([cache.diskCache containsObjectForKey:@"k"]);
 }
 
@@ -787,7 +800,7 @@
     UIImage *image = [self noiseImageWithSize:CGSizeMake(800, 800)];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeMemory completion:nil];
-    [self waitForExpectations:@[stored] timeout:20];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertTrue([cache.diskCache containsObjectForKey:@"k"]);
 }
 
@@ -816,11 +829,11 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     stored.expectedFulfillmentCount = 2;
     [cache storeImage:encoder.gated imageData:nil forKey:@"a" cacheType:SDImageCacheTypeDisk completion:^{ [order addObject:@"a"]; [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     [cache storeImage:[self imageWithSize:CGSizeMake(30, 30) opaque:NO] imageData:nil forKey:@"b" cacheType:SDImageCacheTypeDisk completion:^{ [order addObject:@"b"]; [stored fulfill]; }];
-    XCTAssertTrue([self waitUntil:^BOOL{ return encoder.othersWhileHeld > 0; } timeout:3], @"b is encoded while a is still encoding");
+    XCTAssertTrue([self waitUntil:^BOOL{ return encoder.othersWhileHeld > 0; } timeout:kHJTestHangTimeout], @"b is encoded while a is still encoding");
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[stored] timeout:10];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects(order, (@[@"a", @"b"]), @"completions in the order of the calls (main queue)");
     XCTAssertNotNil([self syncImageOf:cache key:@"a" type:SDImageCacheTypeDisk]);
     XCTAssertNotNil([self syncImageOf:cache key:@"b" type:SDImageCacheTypeDisk]);
@@ -834,7 +847,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     stored.expectedFulfillmentCount = 2;
     [cache storeImage:encoder.gated imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     [cache storeImage:[self imageWithSize:CGSizeMake(30, 30) opaque:NO] imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
     // a sync query asked now sees the last store (it waits for both)
     __block UIImage *seen = nil;
@@ -845,7 +858,7 @@
     [cache queryImageForKey:@"k" options:SDWebImageQueryDiskDataSync context:nil cacheType:SDImageCacheTypeDisk
                  completion:^(UIImage *image, NSData *data, SDImageCacheType cacheType) { seen = image; }];
     XCTAssertEqual(seen.size.width * seen.scale, 30, @"the sync query sees the later store");
-    [self waitForExpectations:@[stored] timeout:10];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     UIImage *found = [self syncImageOf:cache key:@"k" type:SDImageCacheTypeDisk];
     XCTAssertEqual(found.size.width * found.scale, 30);
 }
@@ -858,10 +871,10 @@
     XCTestExpectation *done = [self expectationWithDescription:@"done"];
     done.expectedFulfillmentCount = 2;
     [cache storeImage:encoder.gated imageData:nil forKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [done fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [done fulfill]; }];
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[done] timeout:10];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertNil([self syncImageOf:cache key:@"k" type:SDImageCacheTypeAll]);
     XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
 }
@@ -877,7 +890,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     stored.expectedFulfillmentCount = 2;
     [cache storeImage:encoder.gated imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [order addObject:@"encoded"]; [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     [cache storeImage:[UIImage imageWithData:png] imageData:png forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [order addObject:@"data"]; [stored fulfill]; }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         usleep(200 * 1000);
@@ -888,7 +901,7 @@
     [cache queryImageForKey:@"k" options:SDWebImageQueryDiskDataSync context:nil cacheType:SDImageCacheTypeDisk
                  completion:^(UIImage *image, NSData *data, SDImageCacheType cacheType) { seen = data; }];
     XCTAssertEqualObjects(seen, png, @"the sync query sees the later store");
-    [self waitForExpectations:@[stored] timeout:10];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects(order, (@[@"encoded", @"data"]), @"completions in the order of the calls");
     XCTAssertEqual(encoder.othersWhileHeld, 0, @"the store with data encodes nothing");
     XCTAssertEqualObjects([cache.diskCache dataForKey:@"k"], png);
@@ -903,7 +916,7 @@
     [self addTeardownBlock:^{ [SDImageCodersManager.sharedManager removeCoder:encoder]; }];
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:[self imageWithSize:CGSizeMake(20, 20) opaque:YES] imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:10];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertTrue(encoder.queried);
 }
 
@@ -914,13 +927,13 @@
     encoder.gated = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
     XCTestExpectation *held = [self expectationWithDescription:@"held"], *done = [self expectationWithDescription:@"stored"];
     [cache storeImage:encoder.gated imageData:nil forKey:@"held" cacheType:SDImageCacheTypeDisk completion:^{ [held fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     NSData *expected = UIImagePNGRepresentation([self imageWithSize:CGSizeMake(8, 8) opaque:YES]);
     NSMutableData *data = [expected mutableCopy];
     [cache storeImage:nil imageData:data forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [done fulfill]; }];
     [data resetBytesInRange:NSMakeRange(0, data.length)]; // its disk change waits for the held one
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[held, done] timeout:5];
+    [self waitForExpectations:@[held, done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache.diskCache dataForKey:@"k"], expected);
 }
 
@@ -933,7 +946,7 @@
         width = image.size.width * image.scale;
         [queried fulfill];
     }];
-    [self waitForExpectations:@[queried] timeout:5];
+    [self waitForExpectations:@[queried] timeout:kHJTestHangTimeout];
     return width;
 }
 
@@ -946,7 +959,7 @@
     void (^store)(NSData *, SDImageCacheType) = ^(NSData *imageData, SDImageCacheType type) {
         XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
         [cache storeImage:nil imageData:imageData forKey:@"k" cacheType:type completion:^{ [stored fulfill]; }];
-        [self waitForExpectations:@[stored] timeout:5];
+        [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     };
     [cache storeImage:old imageData:nil forKey:@"k" cacheType:SDImageCacheTypeMemory completion:nil];
     store(nil, SDImageCacheTypeAll);
@@ -970,7 +983,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     stored.expectedFulfillmentCount = 4;
     [cache storeImage:encoder.gated imageData:nil forKey:@"held" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     for (NSString *key in @[@"same", @"other", @"replaced"]) { // their disk changes wait for the held one
         [cache storeImage:nil imageData:data forKey:key cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
     }
@@ -978,7 +991,7 @@
     [cache storeImage:image imageData:nil forKey:@"same" cacheType:SDImageCacheTypeMemory completion:nil]; // the very same object
     [cache storeImage:other imageData:nil forKey:@"other" cacheType:SDImageCacheTypeMemory completion:nil];
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache.memoryCache objectForKey:@"same"], image);
     XCTAssertEqual([cache.memoryCache objectForKey:@"other"], other);
     XCTAssertNil([cache.memoryCache objectForKey:@"replaced"]);
@@ -993,11 +1006,11 @@
     image.sd_extendedObject = first;
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:image imageData:nil forKey:@"k" cacheType:SDImageCacheTypeDisk completion:^{ [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(encoder.gatedStarted, HJTestHangDeadline()), 0);
     first[@"v"] = @"changed"; // the object itself
     image.sd_extendedObject = @{@"v": @"second"};
     dispatch_semaphore_signal(encoder.go);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     __block UIImage *found = nil;
     [cache queryImageForKey:@"k" options:SDWebImageQueryDiskDataSync context:nil cacheType:SDImageCacheTypeDisk
                  completion:^(UIImage *diskImage, NSData *data, SDImageCacheType cacheType) { found = diskImage; }];
@@ -1037,7 +1050,7 @@
     XCTestExpectation *stored = [self expectationWithDescription:@"stored"];
     [cache storeImage:[self imageWithSize:CGSizeMake(width, 4) opaque:YES] imageData:[self pngOfWidth:width] forKey:@"k"
             cacheType:SDImageCacheTypeAll completion:^{ [stored fulfill]; }];
-    [self waitForExpectations:@[stored] timeout:10];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 }
 
 - (void)testBridgeQueriesFollowTheOtherProcess {
@@ -1068,7 +1081,7 @@
         XCTAssertNil(data);
         [query fulfill];
     }];
-    [self waitForExpectations:@[contains, query] timeout:10];
+    [self waitForExpectations:@[contains, query] timeout:kHJTestHangTimeout];
     // cleared
     [self storeWidth:12 in:cache];
     XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeMemory from:NULL], 12);
@@ -1084,13 +1097,13 @@
     XCTAssertEqualObjects([other getItemValueForKey:@"k"], [self pngOfWidth:10], @"the image data as it is");
     XCTestExpectation *removed = [self expectationWithDescription:@"removed"];
     [cache removeImageForKey:@"k" cacheType:SDImageCacheTypeAll completion:^{ [removed fulfill]; }];
-    [self waitForExpectations:@[removed] timeout:10];
+    [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
     XCTAssertNil([other getItemValueForKey:@"k"]);
     [self storeWidth:11 in:cache];
     XCTAssertTrue([other saveItemWithKey:@"theirs" value:[self pngOfWidth:12]]);
     XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
     [cache clearWithCacheType:SDImageCacheTypeAll completion:^{ [cleared fulfill]; }];
-    [self waitForExpectations:@[cleared] timeout:10];
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
     XCTAssertEqual([other getItemsCount], 0);
 }
 
@@ -1109,10 +1122,10 @@
         XCTAssertEqual(image.size.width, 10, @"what was there when it was read");
         [query fulfill];
     }];
-    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(coder.decoding, HJTestHangDeadline()), 0);
     XCTAssertTrue([other saveItemWithKey:@"k" value:[self pngOfWidth:11]]);
     dispatch_semaphore_signal(coder.go);
-    [self waitForExpectations:@[query] timeout:10];
+    [self waitForExpectations:@[query] timeout:kHJTestHangTimeout];
     XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeMemory from:NULL], 0);
     XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:NULL], 11);
 }
@@ -1136,7 +1149,7 @@
     for (int t = 0; t < 3; t++) {
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             int least = 0;
-            NSDate *end = [NSDate dateWithTimeIntervalSinceNow:60];
+            NSDate *end = [NSDate dateWithTimeIntervalSinceNow:kHJTestHangTimeout];
             while (least < steps && end.timeIntervalSinceNow > 0) {
                 @autoreleasepool {
                     least = atomic_load(&stored);
@@ -1149,6 +1162,133 @@
     XCTAssertEqual(atomic_load(&failed), 0);
     XCTAssertEqual(atomic_load(&old), 0);
     XCTAssertEqual([self widthInCache:cache type:SDImageCacheTypeAll from:NULL], steps);
+}
+
+#pragma mark - Audit P0/P1 Regressions
+
+- (void)testZeroMaxAgeExpiresAllData {
+    SDImageCacheConfig *config = [SDImageCacheConfig new];
+    config.maxDiskAge = 0;
+    HJDiskCache *cache = [self diskCacheNamed:@"zero_age" config:config];
+    [cache setData:[self dataOfLength:500 seed:1] forKey:@"k"];
+    XCTAssertTrue([cache containsDataForKey:@"k"]);
+
+    [cache removeExpiredData];
+
+    XCTAssertFalse([cache containsDataForKey:@"k"], @"SDWebImage convention: maxDiskAge == 0 expires all entries");
+    XCTAssertEqual([cache totalCount], 0);
+}
+
+- (void)testSDMemoryCacheAlignsWithSDMemoryCacheBehaviorAndObservesConfig {
+    SDImageCacheConfig *config = [SDImageCacheConfig new];
+    config.maxMemoryCount = 10;
+    config.maxMemoryCost = 1000;
+    HJMemoryCache *cache = [[HJMemoryCache alloc] initWithConfig:config];
+
+    XCTAssertFalse(cache.shouldRemoveAllObjectsWhenEnteringBackground,
+                   @"SDMemoryCache does not clear memory cache on entering background");
+    [cache setObject:@"v" forKey:@"k" cost:10];
+    [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationDidEnterBackgroundNotification object:nil];
+    XCTAssertEqualObjects([cache objectForKey:@"k"], @"v", @"entry must survive background transition");
+
+    [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+    XCTAssertNil([cache objectForKey:@"k"], @"memory warning should still clear cache");
+
+    config.maxMemoryCount = 5;
+    XCTAssertEqual(cache.countLimit, (NSUInteger)5);
+    config.maxMemoryCount = 0;
+    XCTAssertEqual(cache.countLimit, NSUIntegerMax);
+
+    config.maxMemoryCost = 2048;
+    XCTAssertEqual(cache.costLimit, (NSUInteger)2048);
+    config.maxMemoryCost = 0;
+    XCTAssertEqual(cache.costLimit, NSUIntegerMax);
+}
+
+- (void)testSDMemoryCacheAndConfigDeallocateCleanlyWithoutKVOCrash {
+    __weak HJMemoryCache *weakCache = nil;
+    __weak SDImageCacheConfig *weakConfig = nil;
+    @autoreleasepool {
+        SDImageCacheConfig *config = [SDImageCacheConfig new];
+        HJMemoryCache *cache = [[HJMemoryCache alloc] initWithConfig:config];
+        weakCache = cache;
+        weakConfig = config;
+        config.maxMemoryCost = 512;
+        XCTAssertEqual(cache.costLimit, (NSUInteger)512);
+    }
+    XCTAssertNil(weakCache, @"HJMemoryCache must not retain itself through KVO observer");
+    XCTAssertNil(weakConfig, @"SDImageCacheConfig must be released once cache is gone");
+
+    // Cache released while config outlives it: subsequent config mutations must not crash.
+    SDImageCacheConfig *longLivedConfig = [SDImageCacheConfig new];
+    @autoreleasepool {
+        HJMemoryCache *ephemeral = [[HJMemoryCache alloc] initWithConfig:longLivedConfig];
+        XCTAssertNotNil(ephemeral);
+    }
+    longLivedConfig.maxMemoryCost = 1234;
+    longLivedConfig.maxMemoryCount = 56;
+    XCTAssertEqual(longLivedConfig.maxMemoryCost, (NSUInteger)1234);
+}
+
+- (void)testSDDiskCacheTotalSizeMatchesProtocolUnsignedType {
+    SDImageCacheConfig *config = [SDImageCacheConfig new];
+    HJDiskCache *cache = [self diskCacheNamed:@"total_size" config:config];
+    id<SDDiskCache> sdCache = cache;
+    XCTAssertEqual([sdCache totalSize], (NSUInteger)0);
+    NSData *payload = [self dataOfLength:1024 seed:5];
+    [sdCache setData:payload forKey:@"k"];
+    XCTAssertEqual([sdCache totalSize], (NSUInteger)1024);
+    XCTAssertEqual([cache totalSize], (NSUInteger)1024);
+}
+
+#pragma mark - A disk that cannot be cleared
+
+/// Clearing the disk alone fails, and a store asked for before it is skipped as always: memory must not keep a value that
+/// the disk, which still has the one before, never gets. One stored after the clear stays.
+- (void)testAFailedDiskClearLeavesMemoryAndDiskAlike {
+    NSString *path = [self pathNamed:@"c"];
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:path];
+    HJDiskCache *disk = cache.diskCache;
+    UIImage *first = [self imageWithSize:CGSizeMake(10, 10) opaque:YES], *second = [self imageWithSize:CGSizeMake(20, 20) opaque:YES];
+    NSData *firstData = UIImagePNGRepresentation(first), *secondData = UIImagePNGRepresentation(second);
+    for (NSString *key in @[@"before", @"after"]) XCTAssertTrue([disk _setValue:firstData filename:nil extendedData:nil forKey:key]);
+
+    dispatch_semaphore_t go = dispatch_semaphore_create(0);
+    [disk _writeAsync:^{ dispatch_semaphore_wait(go, HJTestGateDeadline()); }];
+    XCTAssertEqual(chmod(path.fileSystemRepresentation, 0555), 0);
+    id before = [cache _beginWriteTokenForKey:@"before" memoryObject:second cost:1 updateMemory:YES];
+    XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
+    [cache clearWithCacheType:SDImageCacheTypeDisk completion:^{ [cleared fulfill]; }];
+    id after = [cache _beginWriteTokenForKey:@"after" memoryObject:second cost:1 updateMemory:YES];
+    dispatch_semaphore_signal(go);
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
+    XCTAssertEqual(chmod(path.fileSystemRepresentation, 0755), 0);
+    XCTAssertEqual([cache.memoryCache objectForKey:@"after"], second);
+
+    XCTestExpectation *written = [self expectationWithDescription:@"written"];
+    [disk _writeAsync:^{
+        [cache _finishWriteToken:before diskChange:^BOOL{ return [disk _setValue:secondData filename:nil extendedData:nil forKey:@"before"]; }];
+        [cache _finishWriteToken:after diskChange:^BOOL{ return [disk _setValue:secondData filename:nil extendedData:nil forKey:@"after"]; }];
+        [written fulfill];
+    }];
+    [self waitForExpectations:@[written] timeout:kHJTestHangTimeout];
+    XCTAssertEqualObjects([disk dataForKey:@"before"], firstData, @"not cleared");
+    XCTAssertNil([cache.memoryCache objectForKey:@"before"], @"the disk has another one");
+    XCTAssertEqualObjects([disk dataForKey:@"after"], secondData);
+    XCTAssertEqual([cache.memoryCache objectForKey:@"after"], second);
+}
+
+/// A clear of the disk that works leaves memory alone, as before.
+- (void)testADiskClearKeepsMemory {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:[self pathNamed:@"c"]];
+    UIImage *image = [self imageWithSize:CGSizeMake(10, 10) opaque:YES];
+    [cache.memoryCache setObject:image forKey:@"k"];
+    XCTAssertTrue([cache.diskCache _setValue:UIImagePNGRepresentation(image) filename:nil extendedData:nil forKey:@"k"]);
+    XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
+    [cache clearWithCacheType:SDImageCacheTypeDisk completion:^{ [cleared fulfill]; }];
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
+    XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
+    XCTAssertEqual([cache.memoryCache objectForKey:@"k"], image);
 }
 
 @end

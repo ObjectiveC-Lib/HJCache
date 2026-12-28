@@ -308,4 +308,74 @@ static double HJProcessCPUSeconds(void) {
     [self report:@"mem_idle_autotrim_200caches_2s_cpu" value:HJMemMedian(runs) unit:@"ms"];
 }
 
+#pragma mark - Releases in the background
+
+/// A cache of 4000 dirty 64 KB buffers is cleared, or replaced by evictions: what the caller waits for, how long the same
+/// work on the main thread takes meanwhile, and how long until the last buffer is freed; idle, and with every core busy.
+- (void)testM20_ReleasesInTheBackground {
+    const int n = 4000;
+    NSArray *keys = [self keys:n];
+    double (^work)(void) = ^double {
+        CFTimeInterval t = CACurrentMediaTime();
+        volatile double x = 0;
+        for (int i = 0; i < 20000000; i++) x += i;
+        return (CACurrentMediaTime() - t) * 1e3;
+    };
+    for (int busy = 0; busy < 2; busy++) {
+        NSMutableArray *clear = [NSMutableArray array], *evict = [NSMutableArray array], *foreground = [NSMutableArray array], *freed = [NSMutableArray array];
+        __block atomic_bool stop = false;
+        dispatch_group_t spinning = dispatch_group_create();
+        if (busy) for (NSUInteger i = 0; i < NSProcessInfo.processInfo.activeProcessorCount; i++) {
+            dispatch_group_enter(spinning);
+            NSThread *thread = [[NSThread alloc] initWithBlock:^{
+                while (!atomic_load_explicit(&stop, memory_order_relaxed)) {}
+                dispatch_group_leave(spinning);
+            }];
+            thread.qualityOfService = NSQualityOfServiceUserInitiated;
+            [thread start];
+        }
+        for (int r = 0; r < 7; r++) @autoreleasepool {
+            __block atomic_int left = n;
+            HJMemoryCache *cache = [HJMemoryCache new];
+            void (^fill)(void) = ^{
+                for (int i = 0; i < n; i++) @autoreleasepool {
+                    void *bytes = malloc(65536);
+                    memset(bytes, i | 1, 65536);
+                    NSData *data = [[NSData alloc] initWithBytesNoCopy:bytes length:65536 deallocator:^(void *b, NSUInteger length) {
+                        free(b);
+                        atomic_fetch_sub(&left, 1);
+                    }];
+                    [cache setObject:data forKey:keys[i] withCost:1];
+                }
+            };
+            fill();
+            CFTimeInterval t = CACurrentMediaTime();
+            [cache removeAllObjects];
+            [clear addObject:@((CACurrentMediaTime() - t) * 1e6)];
+            [foreground addObject:@(work())];
+            while (atomic_load(&left) > 0) usleep(100);
+            atomic_store(&left, n);
+            fill();
+            t = CACurrentMediaTime();
+            [cache removeAllObjects];
+            while (atomic_load(&left) > 0) usleep(100);
+            [freed addObject:@((CACurrentMediaTime() - t) * 1e3)];
+            atomic_store(&left, n);
+            fill();
+            cache.costLimit = n;
+            t = CACurrentMediaTime();
+            for (int i = 0; i < n; i++) [cache setObject:@(i) forKey:@(i) withCost:1]; // each evicts one
+            [evict addObject:@((CACurrentMediaTime() - t) * 1e6 / n)];
+            while (atomic_load(&left) > 0) usleep(100);
+        }
+        atomic_store(&stop, true);
+        dispatch_group_wait(spinning, DISPATCH_TIME_FOREVER);
+        NSString *name = busy ? @"busy" : @"idle";
+        [self report:[NSString stringWithFormat:@"release_%@_clear_call", name] value:HJMemMedian(clear) unit:@"us"];
+        [self report:[NSString stringWithFormat:@"release_%@_evicting_set", name] value:HJMemMedian(evict) unit:@"us/op"];
+        [self report:[NSString stringWithFormat:@"release_%@_main_thread_work", name] value:HJMemMedian(foreground) unit:@"ms"];
+        [self report:[NSString stringWithFormat:@"release_%@_all_freed", name] value:HJMemMedian(freed) unit:@"ms"];
+    }
+}
+
 @end

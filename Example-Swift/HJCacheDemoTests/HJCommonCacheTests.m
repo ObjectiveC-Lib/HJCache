@@ -115,7 +115,7 @@
                     [done fulfill];
                 }];
             }
-            [self waitForExpectations:@[done] timeout:5];
+            [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
         }
         XCTAssertTrue(stored);
         XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], @"new");
@@ -153,10 +153,10 @@
             [contains fulfill];
         }];
     }];
-    [self waitForExpectations:@[set, get, contains] timeout:5];
+    [self waitForExpectations:@[set, get, contains] timeout:kHJTestHangTimeout];
     
     [cache removeObjectForKey:@"k" withBlock:^(NSString *key) { [remove fulfill]; }];
-    [self waitForExpectations:@[remove] timeout:5];
+    [self waitForExpectations:@[remove] timeout:kHJTestHangTimeout];
     XCTAssertFalse([cache containsObjectForKey:@"k"]);
 }
 
@@ -172,7 +172,7 @@
         [done fulfill];
     }];
     
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqual([cache.diskCache totalCount], 0);
 }
 
@@ -195,7 +195,7 @@
         XCTAssertFalse(stored);
         [done fulfill];
     }];
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     chmod([path stringByAppendingPathComponent:@"tmp"].fileSystemRepresentation, 0755);
     XCTAssertFalse([cache storeObject:(id<NSCoding>)[NSObject new] forKey:@"x"], @"not archivable");
     XCTAssertTrue([cache storeObject:nil forKey:@"k"]);
@@ -203,7 +203,7 @@
     // the old API still calls back
     XCTestExpectation *legacy = [self expectationWithDescription:@"legacy"];
     [cache setObject:big forKey:@"k4" withBlock:^{ [legacy fulfill]; }];
-    [self waitForExpectations:@[legacy] timeout:5];
+    [self waitForExpectations:@[legacy] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache.diskCache objectForKey:@"k4"], big);
 }
 
@@ -260,10 +260,10 @@ static NSUInteger HJArchivedSize(id object) {
         (void)[cache objectForKey:@"k"];
         dispatch_semaphore_signal(done);
     });
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     [cache setObject:@"new" forKey:@"k"];
     dispatch_semaphore_signal(go);
-    XCTAssertEqual(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(done, HJTestHangDeadline()), 0);
 
     XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], @"new");
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
@@ -277,10 +277,10 @@ static NSUInteger HJArchivedSize(id object) {
         (void)[cache objectForKey:@"k"];
         dispatch_semaphore_signal(done);
     });
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     [cache removeObjectForKey:@"k"];
     dispatch_semaphore_signal(go);
-    XCTAssertEqual(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(done, HJTestHangDeadline()), 0);
 
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"], @"a removed value came back in memory");
     XCTAssertNil([cache objectForKey:@"k"]);
@@ -294,10 +294,10 @@ static NSUInteger HJArchivedSize(id object) {
         (void)[cache objectForKey:@"k"];
         dispatch_semaphore_signal(done);
     });
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     [cache removeAllObjects];
     dispatch_semaphore_signal(go);
-    XCTAssertEqual(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(done, HJTestHangDeadline()), 0);
 
     XCTAssertEqual(cache.memoryCache.totalCount, (NSUInteger)0);
     XCTAssertNil([cache objectForKey:@"k"]);
@@ -309,10 +309,10 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextDiskReadOf:cache reading:reading go:go];
     XCTestExpectation *done = [self expectationWithDescription:@"get"];
     [cache objectForKey:@"k" withBlock:^(NSString *key, id<NSCoding> object) { [done fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     [cache removeObjectForKey:@"k"];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
 
     XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"], @"a removed value came back in memory");
     XCTAssertNil([cache objectForKey:@"k"]);
@@ -324,11 +324,11 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextDiskReadOf:cache reading:reading go:go];
     XCTestExpectation *done = [self expectationWithDescription:@"get"];
     [cache objectForKey:@"k" withBlock:^(NSString *key, id<NSCoding> object) { [done fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     [cache setObject:@"new" forKey:@"k"];
     [cache.memoryCache removeAllObjects]; // evicted again before the read completes
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
 
     XCTAssertFalse([[cache.memoryCache objectForKey:@"k"] isEqual:@"old"], @"a stale value went to memory");
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
@@ -350,11 +350,11 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customUnarchiveBlock = ^id(NSData *data) { return HJUnarchive(data); };
     XCTestExpectation *stored = [self expectationWithDescription:@"set"];
     [cache setObject:@"new" forKey:@"k" withBlock:^{ [stored fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(archiving, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(archiving, HJTestHangDeadline()), 0);
     [cache.memoryCache removeAllObjects]; // evicted while the set is in progress
     (void)[cache objectForKey:@"k"];      // reads "old" from disk
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 
     XCTAssertFalse([[cache.memoryCache objectForKey:@"k"] isEqual:@"old"], @"memory kept the value the set replaced");
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
@@ -383,7 +383,7 @@ static NSUInteger HJArchivedSize(id object) {
             }
         });
     }
-    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
     int mismatches = 0;
     for (int k = 0; k < keyCount; k++) {
         NSString *key = [NSString stringWithFormat:@"k%d", k];
@@ -410,7 +410,7 @@ static NSUInteger HJArchivedSize(id object) {
     [cache.memoryCache removeAllObjects];
     XCTestExpectation *got = [self expectationWithDescription:@"get"];
     [cache objectForKey:@"k" withBlock:^(NSString *key, id<NSCoding> object) { [got fulfill]; }];
-    [self waitForExpectations:@[got] timeout:5];
+    [self waitForExpectations:@[got] timeout:kHJTestHangTimeout];
     XCTAssertEqual(cache.memoryCache.totalCost, size);
 }
 
@@ -425,7 +425,7 @@ static NSUInteger HJArchivedSize(id object) {
         XCTAssertEqual(memoryCache.totalCount, 1u);
         [stored fulfill];
     }];
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 }
 
 - (void)testMemoryCostLimitAppliesToCommonCacheEntries {
@@ -433,13 +433,14 @@ static NSUInteger HJArchivedSize(id object) {
     NSUInteger size = HJArchivedSize([self dataOfLength:10000 seed:0]);
     for (int i = 0; i < 20; i++) [cache setObject:[self dataOfLength:10000 seed:(uint8_t)i] forKey:[NSString stringWithFormat:@"k%d", i]];
     [cache.memoryCache removeAllObjects];
+    cache.memoryCache.autoTrimInterval = 0; // only the trim after a write can do it
     cache.memoryCache.costLimit = 3 * size;
     for (int i = 0; i < 20; i++) {
         NSString *key = [NSString stringWithFormat:@"k%d", i];
         XCTAssertNotNil([cache objectForKey:key]);
     }
     // the memory cache trims to its cost limit in the background
-    XCTAssertTrue([self waitUntil:^BOOL{ return cache.memoryCache.totalCost <= 3 * size; } timeout:5],
+    XCTAssertTrue([self waitUntil:^BOOL{ return cache.memoryCache.totalCost <= 3 * size; } timeout:kHJTestHangTimeout],
                   @"totalCost %lu, count %lu", (unsigned long)cache.memoryCache.totalCost, (unsigned long)cache.memoryCache.totalCount);
     XCTAssertLessThanOrEqual(cache.memoryCache.totalCount, (NSUInteger)3);
 }
@@ -466,7 +467,7 @@ static NSUInteger HJArchivedSize(id object) {
     [cache objectForKey:@"k" withBlock:^(NSString *key, id<NSCoding> object) {
         @synchronized (results) { [results addObject:(id)object ?: NSNull.null]; }
     }];
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     for (int i = 1; i < n; i++) {
         XCTestExpectation *e = [self expectationWithDescription:[NSString stringWithFormat:@"%d", i]];
         [expectations addObject:e];
@@ -476,8 +477,8 @@ static NSUInteger HJArchivedSize(id object) {
         }];
     }
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:expectations timeout:5];
-    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == n; } } timeout:5]);
+    [self waitForExpectations:expectations timeout:kHJTestHangTimeout];
+    XCTAssertTrue([self waitUntil:^BOOL{ @synchronized (results) { return results.count == n; } } timeout:kHJTestHangTimeout]);
     for (id result in results) XCTAssertEqualObjects(result, @"old");
     XCTAssertEqual(atomic_load(&unarchived), 1, @"one disk read for all the requests");
 }
@@ -489,16 +490,16 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextDiskReadOf:cache reading:reading go:go];
     XCTestExpectation *first = [self expectationWithDescription:@"first"];
     [cache objectForKey:@"k" withBlock:^(NSString *key, id<NSCoding> object) { [first fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(reading, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(reading, HJTestHangDeadline()), 0);
     [cache removeObjectForKey:@"k"];
     XCTestExpectation *second = [self expectationWithDescription:@"second"];
     [cache objectForKey:@"k" withBlock:^(NSString *key, id<NSCoding> object) {
         XCTAssertNil(object, @"got the value of a read that started before the remove");
         [second fulfill];
     }];
-    [self waitForExpectations:@[second] timeout:5]; // does not wait for the gated read
+    [self waitForExpectations:@[second] timeout:kHJTestHangTimeout]; // does not wait for the gated read
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[first] timeout:5];
+    [self waitForExpectations:@[first] timeout:kHJTestHangTimeout];
 }
 
 - (void)testConcurrentAsyncReadsFromManyThreads {
@@ -522,7 +523,7 @@ static NSUInteger HJArchivedSize(id object) {
                 }
             });
         }
-        XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
         XCTAssertEqual(atomic_load(&calls), n, @"every block is called once");
         XCTAssertEqual(atomic_load(&wrong), 0);
     }
@@ -561,11 +562,11 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *stored = [self expectationWithDescription:@"set"];
     [cache setObject:value forKey:key withBlock:^{ [stored fulfill]; }];
-    long reached = dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    long reached = dispatch_semaphore_wait(started, HJTestHangDeadline());
     XCTAssertEqual(reached, 0L);
     if (reached == 0) [cache removeObjectForKey:other];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 
     XCTAssertEqualObjects([cache.diskCache objectForKey:key], value);
     XCTAssertEqualObjects([cache.memoryCache objectForKey:key], value);
@@ -588,14 +589,14 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *stored = [self expectationWithDescription:@"set"];
     [cache setObject:value forKey:@"k" withBlock:^{ [stored fulfill]; }];
-    long reached = dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    long reached = dispatch_semaphore_wait(started, HJTestHangDeadline());
     XCTAssertEqual(reached, 0L);
     if (reached == 0) {
         [cache.memoryCache removeObjectForKey:@"k"];
         if (replace) [cache.memoryCache setObject:value forKey:@"k" withCost:7];
     }
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
 
     XCTAssertEqualObjects([cache.diskCache objectForKey:@"k"], value);
     XCTAssertEqualObjects([cache.memoryCache objectForKey:@"k"], (replace ? value : nil));
@@ -615,7 +616,7 @@ static NSUInteger HJArchivedSize(id object) {
 - (void)drainDiskQueueOf:(HJCommonCache *)cache {
     XCTestExpectation *drained = [self expectationWithDescription:@"drained"];
     [cache.diskCache containsObjectForKey:@"" withBlock:^(NSString *key, BOOL contains) { [drained fulfill]; }];
-    [self waitForExpectations:@[drained] timeout:5];
+    [self waitForExpectations:@[drained] timeout:kHJTestHangTimeout];
 }
 
 - (void)assertMemoryAndDiskOf:(HJCommonCache *)cache key:(NSString *)key equal:(nullable id)expected {
@@ -633,7 +634,7 @@ static NSUInteger HJArchivedSize(id object) {
     dispatch_semaphore_t started = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
     [self gateNextArchiveOf:cache started:started go:go];
     [cache setObject:@"incoming" forKey:key withBlock:nil];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     [key setString:@"other"];
     dispatch_semaphore_signal(go);
     [self drainDiskQueueOf:cache];
@@ -651,7 +652,7 @@ static NSUInteger HJArchivedSize(id object) {
     dispatch_semaphore_t started = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
     [self gateNextArchiveOf:cache started:started go:go];
     [cache setObject:@"hold" forKey:@"hold" withBlock:nil];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     NSMutableString *key = [@"a" mutableCopy];
     XCTestExpectation *read = [self expectationWithDescription:@"read"];
     [cache objectForKey:key withBlock:^(NSString *returnedKey, id object) {
@@ -662,7 +663,7 @@ static NSUInteger HJArchivedSize(id object) {
     [cache.diskCache removeObjectsForKeys:@[key] withBlock:nil];
     [key setString:@"b"];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[read] timeout:5];
+    [self waitForExpectations:@[read] timeout:kHJTestHangTimeout];
     [self drainDiskQueueOf:cache];
     XCTAssertFalse([cache.diskCache containsObjectForKey:@"a"]);
     XCTAssertEqualObjects([cache.diskCache objectForKey:@"b"], @"second");
@@ -691,7 +692,7 @@ static NSUInteger HJArchivedSize(id object) {
                 completion([cache storeObject:@"value" forKey:@"k"]);
             });
         }
-        [self waitForExpectations:@[entered, done] timeout:5];
+        [self waitForExpectations:@[entered, done] timeout:kHJTestHangTimeout];
         XCTAssertFalse([cache.memoryCache containsObjectForKey:@"k"]);
         XCTAssertFalse([cache.diskCache containsObjectForKey:@"k"]);
     }
@@ -712,7 +713,7 @@ static NSUInteger HJArchivedSize(id object) {
             [extended setLength:0];
             return nil;
         }
-        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(go, HJTestGateDeadline());
         return scratch;
     };
     cache.diskCache.customUnarchiveBlock = ^id(NSData *data) { return data; };
@@ -727,7 +728,7 @@ static NSUInteger HJArchivedSize(id object) {
         [done fulfill];
     }];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     NSData *stored = (NSData *)[cache.diskCache objectForKey:@"k"];
     XCTAssertEqualObjects(stored, first);
     XCTAssertEqualObjects([HJDiskCache getExtendedDataFromObject:stored], metadata);
@@ -740,7 +741,7 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(id object) {
         if ([object isEqual:@0]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         }
         return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:nil];
     };
@@ -761,10 +762,10 @@ static NSUInteger HJArchivedSize(id object) {
             XCTAssertTrue(stored);
             [done fulfill];
         }];
-        if (i == 0) XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        if (i == 0) XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     }
     dispatch_semaphore_signal(proceed);
-    [self waitForExpectations:@[done] timeout:10];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     method_setImplementation(method, previous);
     XCTAssertEqual(atomic_load(&writes), 1);
     XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @49);
@@ -793,7 +794,7 @@ static NSUInteger HJArchivedSize(id object) {
         if ([object isEqual:@"later"]) return nil; // cannot be archived: fails
         if ([object isEqual:@"first"]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         }
         return [object dataUsingEncoding:NSUTF8StringEncoding];
     };
@@ -808,13 +809,13 @@ static NSUInteger HJArchivedSize(id object) {
             firstStored = stored;
             [first fulfill];
         }];
-        XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
         [cache storeObject:@"later" forKey:@"key" completion:^(BOOL stored) {
             XCTAssertFalse(stored);
             [later fulfill];
         }];
         dispatch_semaphore_signal(proceed);
-        [self waitForExpectations:@[first, later] timeout:5];
+        [self waitForExpectations:@[first, later] timeout:kHJTestHangTimeout];
     }];
     XCTAssertEqual(atomic_load(&tries), 1, @"the kept one was tried when the later one failed");
     XCTAssertFalse(firstStored);
@@ -826,7 +827,7 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(NSString *object) {
         if ([object isEqualToString:@"first"]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         }
         return [object dataUsingEncoding:NSUTF8StringEncoding];
     };
@@ -846,11 +847,11 @@ static NSUInteger HJArchivedSize(id object) {
                 [done fulfill];
             }];
             if ([value isEqualToString:@"first"]) {
-                XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+                XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
             }
         }
         dispatch_semaphore_signal(proceed);
-        [self waitForExpectations:@[done] timeout:5];
+        [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     }];
     XCTAssertEqualObjects(attempts, (@[@"third", @"second", @"first"]));
     XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"first");
@@ -865,7 +866,7 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(NSString *object) {
         if ([object isEqualToString:@"0"]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         }
         NSMutableData *data = [NSMutableData dataWithLength:3 * 1024 * 1024];
         memset(data.mutableBytes, ' ', data.length);
@@ -890,10 +891,10 @@ static NSUInteger HJArchivedSize(id object) {
                 @synchronized (results) { results[value] = @(stored); }
                 [done fulfill];
             }];
-            if (i == 0) XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+            if (i == 0) XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
         }
         dispatch_semaphore_signal(proceed);
-        [self waitForExpectations:@[done] timeout:10];
+        [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     }];
     return tries;
 }
@@ -937,7 +938,7 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(NSString *object) {
         if ([object isEqualToString:@"gate"]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
             return [object dataUsingEncoding:NSUTF8StringEncoding];
         }
         NSMutableData *data = [NSMutableData dataWithLength:3 * 1024 * 1024];
@@ -962,7 +963,7 @@ static NSUInteger HJArchivedSize(id object) {
         XCTestExpectation *done = [self expectationWithDescription:@"all results"];
         done.expectedFulfillmentCount = 24;
         [cache setObject:@"gate" forKey:@"gate" withBlock:nil];
-        XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
         for (int i = 0; i < 24; i++) {
             NSString *key = @(i % 12).stringValue, *value = [NSString stringWithFormat:@"%d:%@", i / 12, key];
             [cache storeObject:value forKey:key completion:^(BOOL stored) {
@@ -971,7 +972,7 @@ static NSUInteger HJArchivedSize(id object) {
             }];
         }
         dispatch_semaphore_signal(proceed);
-        [self waitForExpectations:@[done] timeout:10];
+        [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     }];
     return tries;
 }
@@ -1016,14 +1017,14 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(id object) {
         // The later write is asked for, but does not reach the disk before the sync one: which of two waiting writes
         // goes first is up to the system, and a sync write that comes last is replaced, not done.
-        if ([object isEqual:@"later"]) XCTAssertEqual(dispatch_semaphore_wait(syncDone, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        if ([object isEqual:@"later"]) XCTAssertEqual(dispatch_semaphore_wait(syncDone, HJTestHangDeadline()), 0);
         return [object dataUsingEncoding:NSUTF8StringEncoding];
     };
     NSMutableArray<NSString *> *stored = [NSMutableArray new];
     [self withStores:^BOOL(NSString *value) {
         if ([value isEqualToString:@"running"]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         }
         @synchronized (stored) { [stored addObject:value]; }
         return YES;
@@ -1032,16 +1033,17 @@ static NSUInteger HJArchivedSize(id object) {
         done.expectedFulfillmentCount = 2;
         // a write of the key is changing the disk: the sync one waits for it, with a later one asked meanwhile
         [cache storeObject:@"running" forKey:@"key" completion:^(BOOL ok) { [done fulfill]; }];
-        XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
         __block BOOL syncResult = NO;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             syncResult = [cache storeObject:@"sync" forKey:@"key"];
             dispatch_semaphore_signal(syncDone);
         });
-        [NSThread sleepForTimeInterval:0.2]; // the sync write has its ticket, and waits
+        // it has its ticket once memory has its value, and waits
+        XCTAssertTrue([self waitUntil:^BOOL { return [[cache.memoryCache objectForKey:@"key"] isEqual:@"sync"]; } timeout:kHJTestHangTimeout]);
         [cache storeObject:@"later" forKey:@"key" completion:^(BOOL ok) { [done fulfill]; }];
         dispatch_semaphore_signal(proceed);
-        [self waitForExpectations:@[done] timeout:10]; // the later write came after the sync one
+        [self waitForExpectations:@[done] timeout:kHJTestHangTimeout]; // the later write came after the sync one
         XCTAssertTrue(syncResult);
     }];
     NSArray *expected = @[@"running", @"sync", @"later"];
@@ -1057,7 +1059,7 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(id object) {
         if ([object isEqual:@"first"]) {
             dispatch_semaphore_signal(started);
-            dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         } else if ([object isEqual:@"second"]) {
             // "first" was kept for this one: now a removeAll, and a write after it that fails
             [weakCache removeAllObjectsWithBlock:^{}];
@@ -1071,10 +1073,10 @@ static NSUInteger HJArchivedSize(id object) {
         return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:nil];
     };
     [cache storeObject:@"first" forKey:@"key" completion:nil];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     [cache storeObject:@"second" forKey:@"key" completion:nil];
     dispatch_semaphore_signal(proceed);
-    [self waitForExpectations:@[failed] timeout:5];
+    [self waitForExpectations:@[failed] timeout:kHJTestHangTimeout];
     XCTAssertNil([cache.diskCache objectForKey:@"key"]);
 }
 
@@ -1085,7 +1087,7 @@ static NSUInteger HJArchivedSize(id object) {
     cache.diskCache.customArchiveBlock = ^NSData *(id object) {
         if ([object isEqual:@"later"]) return nil;
         dispatch_semaphore_signal(started);
-        dispatch_semaphore_wait(proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(proceed, HJTestGateDeadline());
         return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:nil];
     };
     XCTestExpectation *first = [self expectationWithDescription:@"first write"];
@@ -1094,13 +1096,13 @@ static NSUInteger HJArchivedSize(id object) {
         XCTAssertTrue(stored);
         [first fulfill];
     }];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     [cache storeObject:@"later" forKey:@"key" completion:^(BOOL stored) {
         XCTAssertFalse(stored);
         [second fulfill];
     }];
     dispatch_semaphore_signal(proceed);
-    [self waitForExpectations:@[first, second] timeout:5];
+    [self waitForExpectations:@[first, second] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache.diskCache objectForKey:@"key"], @"first");
 }
 
@@ -1110,10 +1112,10 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *done = [self expectationWithDescription:@"async set"];
     [cache setObject:@"A" forKey:@"k" withBlock:^{ [done fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     [cache setObject:@"B" forKey:@"k"]; // asked for later: must win
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     [self assertMemoryAndDiskOf:cache key:@"k" equal:@"B"];
 }
 
@@ -1123,10 +1125,10 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *done = [self expectationWithDescription:@"async set"];
     [cache setObject:@"A" forKey:@"k" withBlock:^{ [done fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     [cache removeObjectForKey:@"k"];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     [self assertMemoryAndDiskOf:cache key:@"k" equal:nil];
 }
 
@@ -1136,10 +1138,10 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *done = [self expectationWithDescription:@"async set"];
     [cache setObject:@"A" forKey:@"k" withBlock:^{ [done fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     [cache removeAllObjects];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[done] timeout:5];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     [self assertMemoryAndDiskOf:cache key:@"k" equal:nil];
 }
 
@@ -1151,12 +1153,12 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *held = [self expectationWithDescription:@"holding write"];
     [cache setObject:@"x" forKey:@"other" withBlock:^{ [held fulfill]; }]; // holds the disk queue
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     XCTestExpectation *removed = [self expectationWithDescription:@"async remove"];
     [cache removeObjectForKey:@"k" withBlock:^(NSString *key) { [removed fulfill]; }];
     [cache setObject:@"B" forKey:@"k"];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[held, removed] timeout:5];
+    [self waitForExpectations:@[held, removed] timeout:kHJTestHangTimeout];
     [self assertMemoryAndDiskOf:cache key:@"k" equal:@"B"];
 }
 
@@ -1167,12 +1169,12 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *held = [self expectationWithDescription:@"holding write"];
     [cache setObject:@"x" forKey:@"other" withBlock:^{ [held fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     XCTestExpectation *cleared = [self expectationWithDescription:@"async removeAll"];
     [cache removeAllObjectsWithBlock:^{ [cleared fulfill]; }];
     [cache setObject:@"B" forKey:@"k"];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[held, cleared] timeout:5];
+    [self waitForExpectations:@[held, cleared] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"B", @"visible right away through the cache");
     [self drainDiskQueueOf:cache];
     [self assertMemoryAndDiskOf:cache key:@"k" equal:@"B"];
@@ -1186,14 +1188,14 @@ static NSUInteger HJArchivedSize(id object) {
     [self gateNextArchiveOf:cache started:started go:go];
     XCTestExpectation *held = [self expectationWithDescription:@"holding write"];
     [cache setObject:@"x" forKey:@"other" withBlock:^{ [held fulfill]; }];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     XCTestExpectation *cleared = [self expectationWithDescription:@"async removeAll"];
     __block atomic_int lastRemoved = 0;
     [cache removeAllObjectsWithProgressBlock:^(int removedCount, int totalCount) { atomic_store(&lastRemoved, removedCount); }
                                     endBlock:^(BOOL error) { XCTAssertFalse(error); [cleared fulfill]; }];
     [cache setObject:@"B" forKey:@"k3"];
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[held, cleared] timeout:5];
+    [self waitForExpectations:@[held, cleared] timeout:kHJTestHangTimeout];
     XCTAssertGreaterThan(atomic_load(&lastRemoved), 0, @"progress was reported before the end");
     [self drainDiskQueueOf:cache];
     [self assertMemoryAndDiskOf:cache key:@"k3" equal:@"B"];
@@ -1216,7 +1218,7 @@ static NSUInteger HJArchivedSize(id object) {
         [done fulfill];
     }];
     [cache setObject:@"D" forKey:@"j" withBlock:^{ [done fulfill]; }];
-    [self waitForExpectations:@[done] timeout:10];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     [self drainDiskQueueOf:cache];
     // Asked for in this order: set k=A, removeAll, set j=D (all three right away), then from A's callback set k=B and
     // remove j, then from the removeAll callback set k=C. The last write of each key wins: k = C, j = nil.
@@ -1258,7 +1260,7 @@ static NSUInteger HJArchivedSize(id object) {
             }
         });
     }
-    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
     [self drainDiskQueueOf:cache];
     for (int k = 0; k < keyCount; k++) {
         NSString *key = [NSString stringWithFormat:@"k%d", k];
@@ -1274,7 +1276,7 @@ static NSUInteger HJArchivedSize(id object) {
     dispatch_semaphore_t go = dispatch_semaphore_create(0);
     [self gateNextArchiveOf:first started:started go:go];
     [first setObject:@"older" forKey:@"k" withBlock:nil];
-    XCTAssertEqual(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_semaphore_wait(started, HJTestHangDeadline()), 0);
     XCTAssertTrue([second storeObject:@"newer" forKey:@"k"]);
     dispatch_semaphore_signal(go);
     [self drainDiskQueueOf:first];
@@ -1361,7 +1363,7 @@ static NSUInteger HJArchivedSize(id object) {
     [HJDiskCache setExtendedData:metadata toObject:object];
     dispatch_semaphore_t go = dispatch_semaphore_create(0);
     [cache.diskCache setObject:@"hold" forKey:@"other" withBlock:^{
-        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(go, HJTestGateDeadline());
     }];
     [cache setObject:object forKey:@"k" withBlock:nil];
     [HJDiskCache setExtendedData:[self dataOfLength:8 seed:2] toObject:object];
@@ -1409,7 +1411,7 @@ static NSUInteger HJArchivedSize(id object) {
     dispatch_semaphore_t go = dispatch_semaphore_create(0), held = dispatch_semaphore_create(0);
     [cache.diskCache removeObjectForKey:@"not there" withBlock:^(NSString *key) {
         dispatch_semaphore_signal(held);
-        dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        dispatch_semaphore_wait(go, HJTestGateDeadline());
     }];
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     return go;
@@ -1438,7 +1440,7 @@ static NSUInteger HJArchivedSize(id object) {
     [cache removeObjectForKey:@"k" withBlock:nil];
     XCTAssertNil([cache objectForKey:@"k"]);
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[removed] timeout:10];
+    [self waitForExpectations:@[removed] timeout:kHJTestHangTimeout];
     [cache setObject:@"again" forKey:@"k"];
     [cache.memoryCache removeAllObjects];
     XCTAssertTrue([cache containsObjectForKey:@"k"]);
@@ -1456,8 +1458,8 @@ static NSUInteger HJArchivedSize(id object) {
     [cache setObject:@"new" forKey:@"n"];
     XCTAssertEqualObjects([cache objectForKey:@"n"], @"new");
     dispatch_semaphore_signal(go);
-    [self waitForExpectations:@[cleared] timeout:10];
-    XCTAssertTrue(([self waitUntil:^BOOL { return [cache.diskCache containsObjectForKey:@"n"]; } timeout:5]));
+    [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
+    XCTAssertTrue(([self waitUntil:^BOOL { return [cache.diskCache containsObjectForKey:@"n"]; } timeout:kHJTestHangTimeout]));
     [cache.memoryCache removeAllObjects];
     XCTAssertEqualObjects([cache objectForKey:@"n"], @"new");
     XCTAssertNil([cache objectForKey:@"k"]);
@@ -1471,7 +1473,7 @@ static NSUInteger HJArchivedSize(id object) {
     XCTAssertEqual(sqlite3_exec(db, "create trigger keep before delete on manifest begin select raise(abort, 'kept'); end;", NULL, NULL, NULL), SQLITE_OK);
     XCTestExpectation *done = [self expectationWithDescription:@"done"];
     [cache removeObjectForKey:@"k" withBlock:^(NSString *key) { [done fulfill]; }];
-    [self waitForExpectations:@[done] timeout:10];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"old");
     sqlite3_exec(db, "drop trigger keep;", NULL, NULL, NULL);
     sqlite3_close(db);
@@ -1491,11 +1493,21 @@ static NSUInteger HJArchivedSize(id object) {
     return [[HJKVStorage alloc] initWithPath:[self pathNamed:name] type:HJKVStorageTypeMixed multiProcess:YES];
 }
 
-/// What a cache stores for `object`.
-- (NSData *)storedBytesOf:(id<NSCoding>)object {
+/// What a cache stores for each of `objects`. With one pair of storages for all: hundreds that are closed at the same time
+/// keep a machine with few cores busy for most of a minute, and the tests that follow wait.
+- (NSArray<NSData *> *)storedBytesOfObjects:(NSArray<id<NSCoding>> *)objects {
     HJCommonCache *cache = [self multiCacheNamed:@"bytes"];
-    XCTAssertTrue([cache storeObject:object forKey:@"k"]);
-    return [[self otherProcessNamed:@"bytes"] getItemValueForKey:@"k"];
+    HJKVStorage *other = [self otherProcessNamed:@"bytes"];
+    NSMutableArray<NSData *> *bytes = [NSMutableArray array];
+    for (id<NSCoding> object in objects) {
+        XCTAssertTrue([cache storeObject:object forKey:@"k"]);
+        [bytes addObject:[other getItemValueForKey:@"k"] ?: [NSData data]];
+    }
+    return bytes;
+}
+
+- (NSData *)storedBytesOf:(id<NSCoding>)object {
+    return [self storedBytesOfObjects:@[object]].firstObject;
 }
 
 - (void)testMemoryFollowsTheOtherProcess {
@@ -1529,7 +1541,7 @@ static NSUInteger HJArchivedSize(id object) {
         XCTAssertNil(object);
         [read fulfill];
     }];
-    [self waitForExpectations:@[read] timeout:5];
+    [self waitForExpectations:@[read] timeout:kHJTestHangTimeout];
 }
 
 /// This process' own changes cost no disk read, also of keys that share the counter.
@@ -1561,7 +1573,7 @@ static NSUInteger HJArchivedSize(id object) {
     XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"mine");
     dispatch_semaphore_signal(blocked);
-    [self waitForExpectations:@[stored] timeout:5];
+    [self waitForExpectations:@[stored] timeout:kHJTestHangTimeout];
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"mine", @"written last");
     XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"new");
@@ -1571,8 +1583,9 @@ static NSUInteger HJArchivedSize(id object) {
 - (void)testNoReadIsOlderThanTheOtherProcess {
     HJCommonCache *cache = [self multiCacheNamed:@"m"];
     HJKVStorage *other = [self otherProcessNamed:@"m"];
-    NSMutableArray<NSData *> *bytes = [NSMutableArray array];
-    for (int i = 0; i < 300; i++) [bytes addObject:[self storedBytesOf:@(i)]];
+    NSMutableArray<NSNumber *> *numbers = [NSMutableArray array];
+    for (int i = 0; i < 300; i++) [numbers addObject:@(i)];
+    NSArray<NSData *> *bytes = [self storedBytesOfObjects:numbers];
     __block atomic_int written = -1, stale = 0;
     dispatch_group_t group = dispatch_group_create();
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -1590,7 +1603,7 @@ static NSUInteger HJArchivedSize(id object) {
             if ([other saveItemWithKey:@"k" value:bytes[i]]) atomic_store(&written, i);
         }
     });
-    XCTAssertEqual(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)), 0);
+    XCTAssertEqual(dispatch_group_wait(group, HJTestHangDeadline()), 0);
     XCTAssertEqual(atomic_load(&stale), 0);
     XCTAssertEqualObjects([cache objectForKey:@"k"], @299);
 }
@@ -1617,7 +1630,7 @@ static NSUInteger HJArchivedSize(id object) {
     }];
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"old");
     XCTAssertTrue([other saveItemWithKey:@"k" value:new]);
-    [self waitForExpectations:@[heard] timeout:10];
+    [self waitForExpectations:@[heard] timeout:kHJTestHangTimeout];
     [observation invalidate];
 }
 
@@ -1633,6 +1646,59 @@ static NSUInteger HJArchivedSize(id object) {
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"old", @"from the disk");
     XCTAssertEqualObjects([cache objectForKey:@"k"], @"old");
     XCTAssertTrue([cache.memoryCache containsObjectForKey:@"k"], @"stays in memory again");
+}
+
+- (void)testAsyncStoreFinalizesMemoryCostEvenWhenDiskWriteFails {
+    NSString *path = [self pathNamed:@"async_cost_fail"];
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:path threshold:0];
+    XCTAssertNotNil(cache);
+    NSData *payload = [self dataOfLength:8192 seed:9];
+    [self setTempDirectoriesUnder:path writable:NO];
+    __weak typeof(self) weakSelf = self;
+    [self addTeardownBlock:^{ [weakSelf setTempDirectoriesUnder:path writable:YES]; }];
+
+    XCTestExpectation *done = [self expectationWithDescription:@"store"];
+    __block BOOL didStore = YES;
+    [cache storeObject:payload forKey:@"k" completion:^(BOOL stored) {
+        didStore = stored;
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[done] timeout:kHJTestHangTimeout];
+    [self setTempDirectoriesUnder:path writable:YES];
+
+    XCTAssertFalse(didStore, @"disk write must fail when tmp/ is read-only");
+    XCTAssertTrue([cache.memoryCache containsObjectForKey:@"k"]);
+    XCTAssertGreaterThanOrEqual(cache.memoryCache.totalCost, payload.length,
+                                @"memory cost must be finalized after archiving even when disk write fails");
+}
+
+/// The disk cannot be cleared: memory and disk agree on what is still there.
+- (void)testAClearThatFailsOnDiskLeavesTheEntriesReadable {
+    for (int async = 0; async < 2; async++) {
+        NSString *path = [self pathNamed:@(async).stringValue];
+        HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:path];
+        for (int i = 0; i < 5; i++) XCTAssertTrue([cache storeObject:@(i) forKey:@(i).stringValue]);
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0555), 0);
+        if (async) {
+            XCTestExpectation *cleared = [self expectationWithDescription:@"cleared"];
+            [cache removeAllObjectsWithBlock:^{ [cleared fulfill]; }];
+            [self waitForExpectations:@[cleared] timeout:kHJTestHangTimeout];
+        } else {
+            [cache removeAllObjects];
+        }
+        XCTAssertEqual(chmod(path.fileSystemRepresentation, 0755), 0);
+        XCTAssertEqual(cache.memoryCache.totalCount, 0u);
+        XCTAssertEqual(cache.diskCache.totalCount, 5);
+        for (int i = 0; i < 5; i++) {
+            NSString *key = @(i).stringValue;
+            XCTAssertTrue([cache containsObjectForKey:key]);
+            XCTAssertEqualObjects([cache objectForKey:key], @(i));
+            XCTAssertEqualObjects([cache.memoryCache objectForKey:key], @(i));
+        }
+        [cache removeAllObjects];
+        XCTAssertNil([cache objectForKey:@"0"]);
+        XCTAssertEqual(cache.diskCache.totalCount, 0);
+    }
 }
 
 @end

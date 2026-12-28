@@ -37,11 +37,12 @@
 - (void)_finishWriteToken:(id)token diskChange:(nullable BOOL (^)(void))diskChange;
 - (void)_removeMemoryReplacedByToken:(id)token;
 - (void)_removeAllQueued:(BOOL)queued clearMemory:(BOOL)clearMemory
-              diskChange:(dispatch_block_t)change completion:(nullable dispatch_block_t)completion;
+              diskChange:(BOOL (^)(void))change completion:(nullable dispatch_block_t)completion;
 @end
 
 /// Implemented in HJDiskCache+SDAdditions.m, not public.
 @interface HJDiskCache (SDAdditionsData)
+- (BOOL)_removeAllObjectsNow;
 /// The image data as the bridge stores it (see HJSDUnwrapLegacyValue), with its extended data.
 - (nullable NSData *)sd_dataForKey:(NSString *)key extendedData:(NSData * _Nullable * _Nullable)extendedData;
 @end
@@ -538,8 +539,8 @@ static NSOperationQueue *SDHJPluginEncodeQueue(void) {
     SDHJPluginIOState *state = [self sd_ioState];
     HJDiskCache *diskCache = self.diskCache;
     [state setPending:YES key:nil];
-    [self _removeAllQueued:YES clearMemory:(cacheType == SDImageCacheTypeAll) diskChange:^{
-        [diskCache removeAllObjects];
+    [self _removeAllQueued:YES clearMemory:(cacheType == SDImageCacheTypeAll) diskChange:^BOOL{
+        return [diskCache _removeAllObjectsNow];
     } completion:^{
         [state setPending:NO key:nil];
         SDHJPluginCallOnMain(completionBlock);

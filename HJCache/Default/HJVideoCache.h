@@ -37,27 +37,31 @@ NS_ASSUME_NONNULL_BEGIN
 #pragma mark - Video Access Methods
 
 - (void)setVideo:(PHAsset *)video forKey:(NSString *)key;
+/// Note: `withType:` is ignored; `HJVideoCache` always stores videos to disk only.
 - (void)setVideo:(nullable PHAsset *)video
        videoData:(nullable NSData *)videoData
           forKey:(NSString *)key
         withType:(HJCachesType)type
        withBlock:(nullable void(^)(void))block;
+/// Note: `withType:` is ignored; `HJVideoCache` always stores videos to disk only.
 - (void)setVideoWithPath:(nullable NSString *)path
                videoData:(nullable NSData *)videoData
                   forKey:(NSString *)key
                 withType:(HJCachesType)type
                withBlock:(nullable void(^)(void))block;
-/// Like the withBlock: versions, and tells whether the video was stored. `completion` runs once, on a global queue
-/// (`block` now does too, and is also called in the cases that used to skip it): NO when there is nothing to store
-/// (nil video or path, asset not found, export and original file both unavailable) or the disk write failed (disk full,
-/// no permission, I/O error, storage not opened yet). A write that a later write or removal of the key (or a
-/// removeAll) replaced before it reached the disk is not a failure: YES.
+/// Like the withBlock: versions, and tells whether the video was stored. `withType:` is ignored; `HJVideoCache` always
+/// stores videos to disk only. `completion` runs once, on a global queue (`block` now does too, and is also called in
+/// the cases that used to skip it): NO when there is nothing to store (nil video or path, asset not found, export and
+/// original file both unavailable) or the disk write failed (disk full, no permission, I/O error, storage not opened
+/// yet). A write that a later write or removal of the key (or a removeAll) replaced before it reached the disk is not
+/// a failure: YES.
 /// A write that failed changes nothing: the video stored before, or an earlier write still exporting, is kept.
 - (void)setVideo:(nullable PHAsset *)video
        videoData:(nullable NSData *)videoData
           forKey:(NSString *)key
         withType:(HJCachesType)type
       completion:(nullable void(^)(BOOL stored))completion;
+/// Note: `withType:` is ignored; `HJVideoCache` always stores videos to disk only.
 - (void)setVideoWithPath:(nullable NSString *)path
                videoData:(nullable NSData *)videoData
                   forKey:(NSString *)key
@@ -79,7 +83,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Path of the file that holds the cached video, or nil when there is none: the key is not cached, or the
 /// video is small enough (up to the disk cache's `inlineThreshold`, 20KB by default) to be stored in the
-/// database. Use the get methods to read the video itself.
+/// database. Use the get methods to read the video itself. Do not change the file: the entry would be taken for damaged,
+/// and removed.
 - (nullable NSString *)getPathForKey:(NSString *)key;
 /// Preferred name for this key. Use getPathForKey: for the current file location.
 - (nullable NSString *)getFileNameForKey:(NSString *)key;
@@ -91,8 +96,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable UIImage *)getImageForVideo:(NSURL *)videoURL;
 /// First frame, scaled down while decoding to fit `maximumSize` (pixels, aspect ratio kept; CGSizeZero: full size).
 + (nullable UIImage *)getImageForVideo:(NSURL *)videoURL maximumSize:(CGSize)maximumSize;
-/// Frame at 2s, at full size, on a background queue; `completed` runs on the main queue. Fails for an asset that is
-/// not exportable.
+/// Frame at 2s, at full size, off the main thread (user-initiated priority); `completed` runs once, on the main queue.
+/// There is no time limit: how long it takes depends on the video and on what else the device is doing. Fails for an
+/// asset that is not exportable.
 + (void)generateImageFromVideo:(NSURL *)url
                      completed:(void (^)(UIImage * _Nullable image, BOOL isSucc))completed;
 /// The same frame scaled down to fit `maximumSize` (CGSizeZero: full size). Fails when the frame cannot be decoded;

@@ -28,6 +28,35 @@
 - (NSString *)notificationName;
 @end
 
+@interface HJKVStorage (HJTestOwner)
+- (BOOL)_lockInProcessSoon;
+- (int)_truncateWALLocked;
+@end
+
+/// Counts how often in a row it had the lock between processes, did not get its own, and gave that one back; and times
+/// how long emptying the WAL holds the lock.
+@interface HJGivingUpStorage : HJKVStorage
+@property (atomic) int inARow, mostInARow, truncates;
+@property (atomic) NSTimeInterval fastestTruncate;
+@end
+
+@implementation HJGivingUpStorage
+- (BOOL)_lockInProcessSoon { // by the thread that has the lock between processes: one at a time
+    BOOL locked = [super _lockInProcessSoon];
+    self.inARow = locked ? 0 : self.inARow + 1;
+    self.mostInARow = MAX(self.mostInARow, self.inARow);
+    return locked;
+}
+- (int)_truncateWALLocked {
+    CFTimeInterval start = CACurrentMediaTime();
+    int result = [super _truncateWALLocked];
+    CFTimeInterval took = CACurrentMediaTime() - start;
+    self.fastestTruncate = self.truncates ? MIN(self.fastestTruncate, took) : took;
+    self.truncates++;
+    return result;
+}
+@end
+
 @interface HJStorageSafetyTests : HJCacheTestCase
 @end
 
@@ -81,16 +110,18 @@
     NSData *content = [self dataOfLength:4000 seed:3];
     for (int move = 0; move < 2; move++) {
         NSString *source = [self oldFileNamed:@"source" content:content];
-        [self holdProcessLockOf:[self pathNamed:@"s"] forSeconds:0.6];
+        HJHeldProcessLock *lock = [self holdProcessLockOf:[self pathNamed:@"s"]];
         __block BOOL stored = NO;
         dispatch_group_t group = dispatch_group_create();
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             stored = [a saveItemWithKey:@"k" fileAtPath:source moveFile:move filename:@"f" extendedData:nil];
         });
-        XCTAssertTrue([self waitUntil:^BOOL { return [self filesAtPath:tmp].count == 1; } timeout:5]);
+        XCTAssertTrue([self waitUntil:^BOOL { return [self filesAtPath:tmp].count == 1; } timeout:kHJTestHangTimeout]);
         [b _removeStaleTempFilesInBackground]; // as each opening does
         [self waitForTrashQueueOf:b];
         XCTAssertEqual([self filesAtPath:tmp].count, 1u, @"move %d", move);
+        XCTAssertTrue(lock.held);
+        [lock giveBack];
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         XCTAssertTrue(stored, @"move %d", move);
         XCTAssertEqualObjects([b getItemValueForKey:@"k"], content);
@@ -150,13 +181,15 @@
     kv.errorLogsEnabled = NO;
     [self execSQL:@"create trigger refuse before insert on manifest begin select raise(abort, 'refused'); end;" in:@"s"];
     NSString *source = [self oldFileNamed:@"source" content:[self dataOfLength:4000 seed:3]];
-    [self holdProcessLockOf:[self pathNamed:@"s"] forSeconds:0.4];
+    HJHeldProcessLock *lock = [self holdProcessLockOf:[self pathNamed:@"s"]];
     dispatch_group_t group = dispatch_group_create();
     dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         XCTAssertFalse([kv saveItemWithKey:@"k" fileAtPath:source moveFile:YES filename:@"f" extendedData:nil]);
     });
-    XCTAssertTrue([self waitUntil:^BOOL { return access(source.fileSystemRepresentation, F_OK) != 0; } timeout:5]);
+    XCTAssertTrue([self waitUntil:^BOOL { return access(source.fileSystemRepresentation, F_OK) != 0; } timeout:kHJTestHangTimeout]);
     [self write:@"new" to:source];
+    XCTAssertTrue(lock.held);
+    [lock giveBack];
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     XCTAssertEqualObjects([NSString stringWithContentsOfFile:source encoding:NSUTF8StringEncoding error:nil], @"new");
     XCTAssertEqual([self filesAtPath:[self in:@"s" file:@"tmp"]].count, 0u);
@@ -287,7 +320,7 @@
         XCTAssertEqual([same valueForKey:@"_processLock"], [writer valueForKey:@"_processLock"]);
         for (int i = 0; i < 4; i++) {
             XCTAssertTrue([writer saveItemWithKey:@"k" value:[self dataOfLength:10 seed:i]]);
-            XCTAssertTrue([self waitUntil:^BOOL { return calls == i + 1; } timeout:3], @"change %d, swapped %d", i, swapped);
+            XCTAssertTrue([self waitUntil:^BOOL { return calls == i + 1; } timeout:kHJTestHangTimeout], @"change %d, swapped %d", i, swapped);
         }
         [observation invalidate];
     }
@@ -295,58 +328,52 @@
 }
 
 /// Threads that read without a pause leave no gap in the lock; the other process keeps the lock between processes busy.
+/// Tells by how often in a row a write had that lock and gave it back for nothing, not by how fast the machine is.
 - (void)testWritesGoOnWhileThreadsReadWithoutAPause {
-    HJKVStorage *a = [self multiStorageNamed:@"s"], *b = [self multiStorageNamed:@"s"];
+    HJGivingUpStorage *a = [[HJGivingUpStorage alloc] initWithPath:[self pathNamed:@"s"] type:HJKVStorageTypeMixed multiProcess:YES];
+    HJKVStorage *b = [self multiStorageNamed:@"s"];
     NSData *value = [self dataOfLength:1000 seed:1];
     for (int i = 0; i < 100; i++) XCTAssertTrue(([a saveItemWithKey:@(i).stringValue value:value]));
     __block atomic_bool stop = false;
     __block atomic_int failed = 0;
+    __block atomic_int written = 0;
     dispatch_group_t group = dispatch_group_create();
-    for (int t = 0; t < 6; t++) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    for (int t = 0; t < 7; t++) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         for (int i = t; !atomic_load(&stop); i++) @autoreleasepool {
             if (t == 0) {
                 if (![b saveItemWithKey:@"other" value:value]) atomic_fetch_add(&failed, 1);
+            } else if (t == 1) {
+                if (![a saveItemWithKey:@"mine" value:value]) atomic_fetch_add(&failed, 1);
+                atomic_fetch_add(&written, 1);
             } else if (![a getItemValueForKey:@(i % 100).stringValue]) atomic_fetch_add(&failed, 1);
         }
     });
-    [NSThread sleepForTimeInterval:0.2];
-    __block atomic_int written = 0;
-    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        while (!atomic_load(&stop)) @autoreleasepool {
-            if (![a saveItemWithKey:@"mine" value:value]) atomic_fetch_add(&failed, 1);
-            atomic_fetch_add(&written, 1);
-        }
-    });
-    BOOL enough = [self waitUntil:^BOOL { return atomic_load(&written) >= 100; } timeout:5];
+    XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&written) >= 100 || a.mostInARow >= 10; } timeout:kHJTestHangTimeout]);
     atomic_store(&stop, true);
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-    XCTAssertTrue(enough, @"%d writes in 5 s", atomic_load(&written));
+    XCTAssertLessThan(a.mostInARow, 10, @"after %d writes", atomic_load(&written));
     XCTAssertEqual(atomic_load(&failed), 0);
 }
 
 /// Another connection reads the WAL when it is to be emptied: nobody waits for that, and it is emptied later.
 - (void)testEmptyingTheWALDoesNotHoldTheLockForAReader {
     NSString *wal = [self in:@"s" file:@"manifest.sqlite-wal"];
-    HJKVStorage *kv = [self multiStorageNamed:@"s"];
+    HJGivingUpStorage *kv = [[HJGivingUpStorage alloc] initWithPath:[self pathNamed:@"s"] type:HJKVStorageTypeMixed multiProcess:YES];
     NSData *value = [self dataOfLength:1000 seed:1];
     XCTAssertTrue([kv saveItemWithKey:@"k" value:value]);
     sqlite3 *db = NULL;
     XCTAssertEqual(sqlite3_open([self in:@"s" file:@"manifest.sqlite"].UTF8String, &db), SQLITE_OK);
     XCTAssertEqual(sqlite3_exec(db, "begin; select count(*) from manifest;", NULL, NULL, NULL), SQLITE_OK);
-    NSTimeInterval longest = 0, end = CACurrentMediaTime() + 4; // it is due after 2 s
-    while (CACurrentMediaTime() < end) {
-        NSTimeInterval start = CACurrentMediaTime();
-        XCTAssertNotNil([kv getItemValueForKey:@"k"]);
-        longest = MAX(longest, CACurrentMediaTime() - start);
-        usleep(2000);
-    }
-    XCTAssertLessThan(longest, 0.7, @"the busy timeout is 1 s");
+    // It is due after 2 s, and then every 2 s. Each would take the busy timeout of 1 s; a slow machine makes some longer.
+    XCTAssertTrue([self waitUntil:^BOOL { return kv.truncates >= 1 && (kv.fastestTruncate < 0.7 || kv.truncates >= 4); } timeout:kHJTestHangTimeout]);
+    XCTAssertLessThan(kv.fastestTruncate, 0.7);
+    XCTAssertNotNil([kv getItemValueForKey:@"k"]);
     NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:wal error:nil];
     XCTAssertGreaterThan(attributes.fileSize, 0ULL, @"it is still read");
     XCTAssertEqual(sqlite3_exec(db, "commit;", NULL, NULL, NULL), SQLITE_OK);
     XCTAssertTrue([self waitUntil:^BOOL {
         return [[NSFileManager defaultManager] attributesOfItemAtPath:wal error:nil].fileSize == 0;
-    } timeout:8]);
+    } timeout:kHJTestHangTimeout]);
     sqlite3_close(db);
 }
 
@@ -371,7 +398,7 @@
     HJResourceCache *multi = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"r"] multiProcess:YES];
     XCTestExpectation *first = [self expectationWithDescription:@"first"];
     [multi setImage:[self imageWithSize:CGSizeMake(50, 50) opaque:YES] forKey:@"x" completion:^(HJResourceType type, BOOL stored) { [first fulfill]; }];
-    [self waitForExpectations:@[first] timeout:10];
+    [self waitForExpectations:@[first] timeout:kHJTestHangTimeout];
     UIImage *image = [self noiseImageWithSize:CGSizeMake(1500, 1500)];
     for (int round = 0; round < 5; round++) {
         HJResourceCache *cache = [[HJResourceCache alloc] initWithPath:[self pathNamed:@"r"]];
@@ -382,7 +409,7 @@
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:0.3];
         while (end.timeIntervalSinceNow > 0) @autoreleasepool { if (![cache.imageMemoryCache containsObjectForKey:key]) missing++; }
         XCTAssertEqual(missing, 0, @"round %d", round);
-        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&done); } timeout:10]);
+        XCTAssertTrue([self waitUntil:^BOOL { return atomic_load(&done); } timeout:kHJTestHangTimeout]);
         XCTAssertNotNil([cache imageForKey:key]);
     }
 }

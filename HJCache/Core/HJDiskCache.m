@@ -12,6 +12,7 @@
 #import <CommonCrypto/CommonCrypto.h>
 #import <objc/runtime.h>
 #import <limits.h>
+#import <math.h>
 #import <stdlib.h>
 #import <time.h>
 #import <pthread/pthread.h>
@@ -35,10 +36,11 @@ static const void *const kHJDiskCacheQueueKey = &kHJDiskCacheQueueKey;
 /// Delay of the trim a write over costLimit/countLimit dispatches (see _trimToLimitsAfterWrite).
 static const NSTimeInterval kLimitTrimDelay = 0.005;
 
-/// Free disk space in bytes.
-static int64_t _HJDiskSpaceFree(void) {
+/// Free disk space in bytes for the file system containing `path` (falls back to NSHomeDirectory() if empty).
+static int64_t _HJDiskSpaceFree(NSString * _Nullable path) {
+    NSString *target = path.length > 0 ? path : NSHomeDirectory();
     NSError *error = nil;
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:&error];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:target error:&error];
     if (error) return -1;
     int64_t space = [[attrs objectForKey:NSFileSystemFreeSize] longLongValue];
     if (space < 0) space = -1;
@@ -108,6 +110,7 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
 @interface _HJDiskWriteEntry : NSObject {
 @public
     pthread_mutex_t mutex; // held during the disk change
+    BOOL mutexInitialized;
     uint64_t landed;       // highest sequence number of a write that changed the disk (`mutex`)
     NSUInteger users;      // writes asked for and not ended (`_lock` of the order)
 }
@@ -115,11 +118,13 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
 @implementation _HJDiskWriteEntry
 - (instancetype)init {
     self = [super init];
-    pthread_mutex_init(&mutex, NULL);
+    if (self) {
+        mutexInitialized = (pthread_mutex_init(&mutex, NULL) == 0);
+    }
     return self;
 }
 - (void)dealloc {
-    pthread_mutex_destroy(&mutex);
+    if (mutexInitialized) pthread_mutex_destroy(&mutex);
 }
 @end
 
@@ -148,18 +153,21 @@ static inline NSString * _Nonnull _HJFileNameForKey(NSString * _Nullable key) {
     uint64_t _sequence;
     uint64_t _epoch;
     pthread_rwlock_t _allLock; // key changes: read; removeAll wipe: write
+    BOOL _allLockInitialized;
 }
 
 - (instancetype)init {
     self = [super init];
-    _lock = OS_UNFAIR_LOCK_INIT;
-    _entries = [NSMutableDictionary new];
-    pthread_rwlock_init(&_allLock, NULL);
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _entries = [NSMutableDictionary new];
+        _allLockInitialized = (pthread_rwlock_init(&_allLock, NULL) == 0);
+    }
     return self;
 }
 
 - (void)dealloc {
-    pthread_rwlock_destroy(&_allLock);
+    if (_allLockInitialized) pthread_rwlock_destroy(&_allLock);
 }
 
 /// Takes the turn of a write of `key` (in call order). Every ticket must be ended with endWrite:change:.
@@ -231,17 +239,20 @@ static pthread_mutex_t _globalInstancesLock = PTHREAD_MUTEX_INITIALIZER; // for 
 @interface _HJOpeningLock : NSObject {
 @public
     pthread_mutex_t mutex;
+    BOOL mutexInitialized;
     NSUInteger users; // _globalInstancesLock
 }
 @end
 @implementation _HJOpeningLock
 - (instancetype)init {
     self = [super init];
-    pthread_mutex_init(&mutex, NULL);
+    if (self) {
+        mutexInitialized = (pthread_mutex_init(&mutex, NULL) == 0);
+    }
     return self;
 }
 - (void)dealloc {
-    pthread_mutex_destroy(&mutex);
+    if (mutexInitialized) pthread_mutex_destroy(&mutex);
 }
 @end
 static NSMutableDictionary<NSString *, _HJOpeningLock *> *_openingLocks; // the directories being looked up or opened
@@ -276,9 +287,24 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
     return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:real length:strlen(real)];
 }
 
+/// Tells whether an archive has an object of a class this process does not have (at any depth). The error does not: it
+/// has the code of damaged data.
+@interface _HJMissingClassDetector : NSObject <NSKeyedUnarchiverDelegate> {
+@public
+    BOOL missing;
+}
+@end
+@implementation _HJMissingClassDetector
+- (nullable Class)unarchiver:(NSKeyedUnarchiver *)unarchiver cannotDecodeObjectOfClassName:(NSString *)name originalClasses:(NSArray<NSString *> *)classNames {
+    missing = YES;
+    return Nil; // fails, as without a delegate
+}
+@end
+
 @implementation HJDiskCache {
     HJKVStorage *_kv;
     pthread_mutex_t _lock;
+    BOOL _lockInitialized;
     NSTimeInterval _autoTrimInterval; // _lock
     uint64_t _autoTrimGeneration; // counts the changes of the interval (_lock)
     dispatch_queue_t _queue;
@@ -305,7 +331,7 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
     if (!current || !(interval > 0) || interval >= (double)(INT64_MAX / NSEC_PER_SEC)) return;
     interval = MAX(interval, 0.01);
     __weak typeof(self) _self = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         __strong typeof(_self) self = _self;
         if (![self _isAutoTrimGeneration:generation]) return;
         [self _trimInBackground];
@@ -396,15 +422,20 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
 }
 
 - (void)_trimToAge:(NSTimeInterval)ageLimit {
+    if (isnan(ageLimit)) return;
     if (ageLimit <= 0) {
         [_kv removeAllItems];
         return;
     }
-    long timestamp = time(NULL);
-    if (timestamp <= ageLimit) return;
-    long age = timestamp - ageLimit;
-    if (age >= INT_MAX) return;
-    [_kv removeItemsEarlierThanTime:(int)age];
+    int64_t timestamp = (int64_t)time(NULL);
+    if ((double)timestamp <= ageLimit) return;
+    double cutoff = (double)timestamp - ageLimit;
+    if (cutoff <= 0) return;
+    if (cutoff >= (double)INT64_MAX) {
+        [_kv removeAllItems];
+        return;
+    }
+    [_kv removeItemsEarlierThanTime:(int64_t)cutoff];
 }
 
 - (void)_trimToFreeDiskSpace:(NSUInteger)targetFreeDiskSpace {
@@ -413,7 +444,7 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
     int64_t totalBytes = [_kv getItemsSize];
     if (totalBytes <= 0) return;
     
-    int64_t diskFreeBytes = _HJDiskSpaceFree();
+    int64_t diskFreeBytes = _HJDiskSpaceFree(_path);
     if (diskFreeBytes < 0) return;
     
     if (targetFreeDiskSpace > (NSUInteger)INT64_MAX) targetFreeDiskSpace = (NSUInteger)INT64_MAX;
@@ -471,7 +502,7 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationWillTerminateNotification object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
-    pthread_mutex_destroy(&_lock);
+    if (_lockInitialized) pthread_mutex_destroy(&_lock);
 }
 
 - (instancetype)init {
@@ -564,7 +595,7 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
     _path = path.copy;
     _multiProcess = multiProcess;
 
-    pthread_mutex_init(&_lock, NULL);
+    _lockInitialized = (pthread_mutex_init(&_lock, NULL) == 0);
     _queue = dispatch_queue_create("com.hj.cache.disk", DISPATCH_QUEUE_CONCURRENT);
     dispatch_queue_set_specific(_queue, kHJDiskCacheQueueKey, (__bridge void *)self, NULL);
     _inlineThreshold = threshold;
@@ -642,6 +673,7 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
     if (!item.value) return nil;
     
     id object = nil;
+    BOOL classMissing = NO;
     // read once, through the atomic property: another thread may replace the block during the read
     id (^unarchive)(NSData *) = self.customUnarchiveBlock;
     if (unarchive) {
@@ -650,11 +682,18 @@ static NSString *_HJInstanceKeyForPath(NSString *path) {
         NSError *error;
         NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:item.value error:&error];
         unarchiver.requiresSecureCoding = NO;
+        __attribute__((objc_precise_lifetime)) _HJMissingClassDetector *detector = [_HJMissingClassDetector new];
+        unarchiver.delegate = detector; // not retained
         object = [unarchiver decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:&error];
+        unarchiver.delegate = nil;
+        classMissing = detector->missing;
         if (error) {
             if (self.errorLogsEnabled) NSLog(@"NSKeyedUnarchiver unarchive failed with error: %@", error);
         }
     }
+    // An app and its extension, or two versions of an app, need not have the same classes: the entry is good, only not
+    // for this process. Nothing of it is returned: the object may lack what could not be decoded.
+    if (classMissing) return nil;
     if (!object && !unarchive) {
         // corrupted entry: evict it, otherwise it stays as a permanent miss. Only this version of it: the key may
         // have been written again while this value was being unarchived.
@@ -972,6 +1011,11 @@ static const int kHJDiskFormatRaw = 2;
 
 - (void)removeAllObjects {
     [_kv removeAllItems];
+}
+
+/// removeAllObjects, telling whether it was done. Used by the SDWebImage bridge.
+- (BOOL)_removeAllObjectsNow {
+    return [_kv removeAllItems];
 }
 
 - (void)removeAllObjectsWithBlock:(void(^)(void))block {
